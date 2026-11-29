@@ -29,6 +29,9 @@ import pandas as pd
 from fpdf import FPDF, XPos, YPos
 from fpdf.fonts import FontFace
 
+import hunt_rollup as hr
+from hunt_rollup import SPECIES, SPECIES_COLS, parse_hunters, species_totals
+
 # matplotlib is imported lazily (first chart only, Agg backend) to keep app memory low.
 plt = None
 mdates = None
@@ -49,9 +52,6 @@ FARM_MAPS_DIR = BASE_DIR / "farm_maps"
 CLUB_TZ = ZoneInfo("America/Chicago")
 
 # Mirrors app.py constants (kept here so this module has no Streamlit import).
-SPECIES = ["Mallard", "Gadwall", "Teal", "Pintail", "Wood Duck", "Widgeon",
-           "Shoveler", "Canvasback", "Redhead", "Divers", "Geese"]
-SPECIES_COLS = {sp: sp.lower().replace(" ", "_") + "_count" for sp in SPECIES}
 WELLS = ["Main", "South Block"]
 RAIN_MONTHS = {7: "Jul", 8: "Aug", 9: "Sep", 10: "Oct"}
 FARM_ACTIVITIES = ["Planting", "Coffee Bean Spraying", "Brushing", "Farm Disking"]
@@ -96,23 +96,6 @@ def clean(v) -> str:
 
 
 # ---------------- helpers mirrored from app.py ----------------
-def parse_hunters(raw) -> list[str]:
-    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
-        return []
-    if isinstance(raw, list):
-        return [str(h).strip() for h in raw if str(h).strip()]
-    text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
-    parts = text.split("\n") if "\n" in text else (text.split(" | ") if " | " in text else [text])
-    return [p.strip() for p in parts if p.strip()]
-
-
-def season_birds_per_hunter(df: pd.DataFrame):
-    if df is None or df.empty:
-        return None
-    slots = int(df["hunters"].apply(lambda h: len(parse_hunters(h))).sum())
-    return round(float(df["daily_total"].fillna(0).sum()) / slots, 2) if slots else None
-
-
 def _run_bounds(r: dict, now=None):
     if not r.get("on_date"):
         return None
@@ -277,8 +260,9 @@ def chart_line(dates, values, title, labels=None, w=7.2, h=2.6):
     m = max(values) if values else 1
     for i, (d, v) in enumerate(zip(dates, values)):
         lab = f"{v}" + (f"  {clean(labels[i])}" if labels else "")
-        ax.annotate(lab, (d, v), textcoords="offset points", xytext=(0, 9), ha="center", fontsize=8, color=SLATE)
-    ax.set_ylim(0, m * 1.3 if m else 1)
+        ax.annotate(lab, (d, v), textcoords="offset points", xytext=(0, 9 if i % 2 == 0 else 21), ha="center",
+                    fontsize=8, color=SLATE)
+    ax.set_ylim(0, m * 1.4 if m else 1)
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
     if len(dates) <= 10:
         ax.set_xticks(list(dates))
@@ -609,63 +593,7 @@ def _toc(pdf: DDReport, outline):
         pdf.cell(12, 5.6 if s.level == 0 else 5, str(s.page_number), align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
 
-# ---------------- data rollups ----------------
-def species_totals(df: pd.DataFrame) -> dict:
-    return {sp: int(df[SPECIES_COLS[sp]].sum()) for sp in SPECIES if SPECIES_COLS[sp] in df.columns}
-
-
-def hunt_stats(df: pd.DataFrame) -> dict:
-    n = len(df)
-    slots = int(df["hunters"].apply(lambda h: len(parse_hunters(h))).sum()) if n else 0
-    return {
-        "total": int(df["daily_total"].sum()) if n else 0,
-        "hunts": n,
-        "avg": round(float(df["daily_total"].mean()), 1) if n else 0,
-        "best": int(df["daily_total"].max()) if n else 0,
-        "bph": season_birds_per_hunter(df),
-        "slots": slots,
-    }
-
-
-def hunter_pivot(df: pd.DataFrame) -> pd.DataFrame:
-    rows = []
-    for _, r in df.iterrows():
-        for name in parse_hunters(r.get("hunters")):
-            rows.append({"Hunter": name, "Ducks": int(r.get("daily_total") or 0), "Hunts": 1})
-    if not rows:
-        return pd.DataFrame(columns=["Hunter", "Hunts", "Ducks", "Birds / Hunter-Day"])
-    p = pd.DataFrame(rows).groupby("Hunter", as_index=False).agg(Hunts=("Hunts", "sum"), Ducks=("Ducks", "sum"))
-    p["Birds / Hunter-Day"] = (p["Ducks"] / p["Hunts"]).round(2)
-    return p.sort_values(["Ducks", "Hunter"], ascending=[False, True])
-
-
-def group_pivot(df: pd.DataFrame, key: str, label: str) -> pd.DataFrame:
-    t = df.copy()
-    t["_g"] = t[key].fillna("-")
-    t["_n"] = t["hunters"].apply(lambda h: len(parse_hunters(h)))
-    g = t.groupby("_g", as_index=False).agg(Hunts=("date", "count"), Ducks=("daily_total", "sum"), Slots=("_n", "sum"))
-    g = g.rename(columns={"_g": label, "Slots": "Hunter Slots"})
-    g["Birds / Hunter"] = g.apply(lambda r: round(r["Ducks"] / r["Hunter Slots"], 2) if r["Hunter Slots"] else None, axis=1)
-    return g.sort_values("Ducks", ascending=False)
-
-
-def weekly_totals(df: pd.DataFrame) -> pd.DataFrame:
-    d = df.sort_values("date").copy()
-    d["date"] = pd.to_datetime(d["date"], errors="coerce")
-    d["week_start"] = d["date"] - pd.to_timedelta(d["date"].dt.dayofweek, unit="D")
-    w = d.groupby("week_start")["daily_total"].sum().reset_index().sort_values("week_start")
-    w["Week"] = w["week_start"].dt.strftime("Week of %b %d")
-    return w
-
-
-def _top_species(row) -> str:
-    best, cnt = "", 0
-    for sp in SPECIES:
-        v = row.get(SPECIES_COLS[sp], 0) or 0
-        if v > cnt:
-            best, cnt = sp, v
-    return f"{best} {int(cnt)}" if cnt else "-"
-
+# ---------------- data rollups (per hunting DAY, via hunt_rollup) ----------------
 
 def _short_date(d) -> str:
     d = pd.to_datetime(d)
@@ -673,76 +601,78 @@ def _short_date(d) -> str:
 
 
 # ---------------- report sections (shared by every report) ----------------
+def _hd_card(st: dict):
+    return ("Birds / Hunter-Day", f"{st['avg_per_hunter_day']:.2f}" if st["avg_per_hunter_day"] is not None else "-",
+            f"{st['hunter_days']} hunter-days")
+
+
 def sec_dashboard(pdf: DDReport, df: pd.DataFrame, period: str):
-    st = hunt_stats(df)
-    pdf.section("Dashboard", f"Season: {period}. Same cards and charts as the app's Dashboard.")
-    pdf.cards([("Total Ducks", f"{st['total']:,}"), ("Hunting Days", st["hunts"]),
-               ("Avg Daily Bag", st["avg"]), ("Best Day", st["best"]),
-               ("Hunter Avg", f"{st['bph']:.2f}" if st["bph"] is not None else "-", f"{st['slots']} hunter-slots")])
+    st = hr.period_stats(df)
+    daily = hr.daily_rollup(df)
+    pdf.section("Dashboard", f"Season: {period}. Everything below is per hunting day - one date counts once, however many places were hunted.")
+    pdf.cards([("Total Ducks", f"{st['total']:,}"), ("Days Hunted", st["days"]),
+               ("Avg Birds / Day", st["avg_per_day"]), ("Best Day", st["best_day"]), _hd_card(st)])
     tot = species_totals(df)
     nz = {k: v for k, v in tot.items() if v}
     if nz:
         items = sorted(nz.items(), key=lambda kv: -kv[1])
         pdf.chart_pair(chart_pie(nz, "Harvest by Species"),
                        chart_barh([k for k, _ in items], [v for _, v in items], "Birds by Species", color=BROWN))
-    pdf.section("Recent Activity", level=1)
-    recent = df.head(5)
-    pdf.table(["Date", "Location", "Ducks", "Hunters", "Top Species"],
-              [[_short_date(r["date"]), r.get("location"), int(r["daily_total"]),
-                ", ".join(parse_hunters(r.get("hunters"))), _top_species(r)] for _, r in recent.iterrows()],
-              widths=(18, 22, 12, 100, 28), align=("LEFT", "LEFT", "CENTER", "LEFT", "LEFT"))
+    pdf.section("Recent Activity", "One row per day; Hunters counts each person once per day.", level=1)
+    recent = hr.recent_days(daily, 5)
+    pdf.table(["Date", "Locations", "Hunts", "Hunters", "Ducks", "Top Species"],
+              [[_short_date(r["date"]), r["locations"], int(r["hunts"]), int(r["hunter_count"]), int(r["ducks"]),
+                hr.top_species_label(r)] for _, r in recent.iterrows()],
+              widths=(24, 62, 14, 16, 16, 54), align=("LEFT", "LEFT", "CENTER", "CENTER", "CENTER", "LEFT"))
 
 
 def sec_analytics(pdf: DDReport, df: pd.DataFrame):
-    pdf.section("Season Analytics", "Daily Bag Trend, Top 5 Days and Weekly Totals, as on the Season Analytics page.", need=110)
-    d = df.sort_values("date")
-    pdf.chart(chart_line(list(pd.to_datetime(d["date"])), [int(v) for v in d["daily_total"]],
-                         "Ducks per Hunt Day", labels=list(d["location"].fillna(""))))
-    w = weekly_totals(df)
-    by_hunt = d.copy()
-    by_hunt["lab"] = by_hunt["date"].apply(_short_date)
-    bph = [round(r["daily_total"] / max(len(parse_hunters(r["hunters"])), 1), 2) for _, r in by_hunt.iterrows()]
-    pdf.chart_pair(chart_bar(list(w["Week"]), [int(v) for v in w["daily_total"]], "Ducks by Week"),
-                   chart_bar(list(by_hunt["lab"]), bph, "Birds per Hunter, by Hunt", color=BROWN, fmt="{:.2f}"))
+    pdf.section("Season Analytics", "Daily Bag Trend, Top 5 Days and Weekly Totals - per hunting day.", need=110)
+    daily = hr.daily_rollup(df)
+    pdf.chart(chart_line(list(daily["date"]), [int(v) for v in daily["ducks"]],
+                         "Ducks per Hunting Day", labels=list(daily["locations"])))
+    w = hr.weekly_rollup(daily)
+    by_day = [round(r["ducks"] / r["hunter_count"], 2) if r["hunter_count"] else 0 for _, r in daily.iterrows()]
+    pdf.chart_pair(chart_bar([x.replace("Week of ", "Week of\n") for x in w["Week"]], [int(v) for v in w["ducks"]], "Ducks by Week"),
+                   chart_bar([_short_date(d) for d in daily["date"]], by_day, "Birds per Hunter-Day, by Day",
+                             color=BROWN, fmt="{:.2f}"))
     pdf.section("Top 5 Days", level=1)
-    top = df.nlargest(5, "daily_total")
-    pdf.table(["Date", "Location", "Ducks", "Hunters"],
-              [[_short_date(r["date"]), r.get("location"), int(r["daily_total"]),
-                ", ".join(parse_hunters(r.get("hunters")))] for _, r in top.iterrows()],
-              widths=(22, 26, 14, 118), align=("LEFT", "LEFT", "CENTER", "LEFT"))
+    top = hr.top_days(daily, 5)
+    pdf.table(["Date", "Locations", "Hunts", "Hunters", "Ducks"],
+              [[_short_date(r["date"]), r["locations"], int(r["hunts"]), int(r["hunter_count"]), int(r["ducks"])]
+               for _, r in top.iterrows()],
+              widths=(26, 90, 16, 18, 18), align=("LEFT", "LEFT", "CENTER", "CENTER", "CENTER"))
 
 
 def sec_breakdowns(pdf: DDReport, df: pd.DataFrame):
-    pdf.section("Harvest Breakdown", "Species by hunt, birds by blind and by hunter.")
-    d = df.sort_values("date")
-    used = [sp for sp in SPECIES if int(d[SPECIES_COLS[sp]].sum())]
-    cats = [f"{_short_date(r['date'])}\n{clean(r['location'])}" for _, r in d.iterrows()]
-    pdf.chart(chart_stacked(cats, {sp: [int(v) for v in d[SPECIES_COLS[sp]]] for sp in used},
-                            "Species Mix by Hunt", h=2.6))
-    loc = group_pivot(df, "location", "Location")
-    hp = hunter_pivot(df)
+    pdf.section("Harvest Breakdown", "Species mix by hunting day, and birds and days hunted by blind / location.")
+    daily = hr.daily_rollup(df)
+    used = [sp for sp in SPECIES if int(daily[SPECIES_COLS[sp]].sum())]
+    cats = [_short_date(d) for d in daily["date"]]
+    pdf.chart(chart_stacked(cats, {sp: [int(v) for v in daily[SPECIES_COLS[sp]]] for sp in used},
+                            "Species Mix by Hunting Day", h=2.6))
+    loc = hr.location_pivot(df)
     pdf.chart_pair(chart_bar(list(loc["Location"]), [int(v) for v in loc["Ducks"]], "Ducks by Blind / Location"),
-                   chart_barh(list(hp["Hunter"]), [int(v) for v in hp["Ducks"]],
-                              "Ducks on Hunts Attended, by Hunter", color=BROWN))
-    pdf.note("Hunter totals use the app's club-style attribution: each hunter is credited the full day's bag for "
-             "every hunt they were on. Names are shown exactly as entered on each report.")
+                   chart_bar(list(loc["Location"]), [int(v) for v in loc["Days Hunted"]], "Days Hunted by Blind / Location",
+                             color=BROWN))
+    pdf.note("Ducks by location are summed per hunt. Days hunted counts distinct dates at each location, so a day with "
+             "two blinds counts once at each blind but only once in the season total.")
 
 
 def sec_hunt_log(pdf: DDReport, df: pd.DataFrame, new_page=True):
-    pdf.section("Hunt Log", "Every hunt in the period, with conditions and species counts (species with no birds are left off).",
-                new_page=new_page, orientation="L")
-    d = df.sort_values("date", ascending=False)
+    pdf.section("Hunt Log", "One row per hunt (a day with several hunts shows several rows), with conditions and species counts. "
+                "Species with no birds are left off.", new_page=new_page, orientation="L")
+    d = df.sort_values(["date", "id"] if "id" in df.columns else "date", ascending=False)
     used = [sp for sp in SPECIES if int(d[SPECIES_COLS[sp]].sum())]
-    headers = ["Date", "Location", "Hunters", "#", "Ducks", "B/H", "Wind", "Hi", "Lo"] + used
+    headers = ["Date", "Location", "Hunters", "#", "Ducks", "Wind", "Hi", "Lo"] + used
     rows = []
     for _, r in d.iterrows():
         hs = parse_hunters(r.get("hunters"))
         rows.append([pd.to_datetime(r["date"]).strftime("%a %m/%d/%y"), r.get("location"), ", ".join(hs), len(hs),
-                     int(r["daily_total"]), round(r["daily_total"] / len(hs), 2) if hs else "",
-                     r.get("wind"), r.get("temp_high"), r.get("temp_low")] +
+                     int(r["daily_total"]), r.get("wind"), r.get("temp_high"), r.get("temp_low")] +
                     [int(r[SPECIES_COLS[sp]]) for sp in used])
     sp_w = 14
-    fixed = [24, 22, 0, 7, 11, 10, 16, 8, 8]
+    fixed = [24, 22, 0, 7, 11, 16, 8, 8]
     fixed[2] = pdf.cw - sum(fixed) - sp_w * len(used)
     pdf.table(headers, rows, widths=fixed + [sp_w] * len(used),
               align=["LEFT", "LEFT", "LEFT"] + ["CENTER"] * (len(headers) - 3), size=7.5)
@@ -757,27 +687,30 @@ def sec_hunt_log(pdf: DDReport, df: pd.DataFrame, new_page=True):
         sp = ", ".join(f"{s} {int(r[SPECIES_COLS[s]])}" for s in SPECIES if r[SPECIES_COLS[s]])
         pdf.note(f"Weather: {r.get('wind') or '-'} | High {r.get('temp_high')}F / Low {r.get('temp_low')}F | "
                  f"River: {r.get('river_level') or '-'} | Rain: {r.get('rainfall') or 0}\"    Species: {sp}", italic=False)
-        pdf.note(f"Hunters: {', '.join(parse_hunters(r.get('hunters'))) or '-'}", italic=False)
+        pdf.note(f"Hunters (as entered on this hunt): {', '.join(parse_hunters(r.get('hunters'))) or '-'}", italic=False)
         if clean(r.get("notes")):
             pdf.note(f"Notes: {r.get('notes')}")
         pdf.ln(1.5)
 
 
+def _pivot_table(pdf: DDReport, label: str, g: pd.DataFrame):
+    cols = [label] + hr.PIVOT_COLUMNS
+    pdf.table(["Location" if label == "Location" else label, "Days Hunted", "Hunts", "Ducks", "Hunter-Days",
+               "Birds / Hunter-Day", "Avg Birds / Day"],
+              g[cols].values.tolist(), align=("LEFT",) + ("CENTER",) * 6)
+
+
 def sec_pivots(pdf: DDReport, df: pd.DataFrame):
-    pdf.section("Pivot Summaries", "The Reports page pivot, rolled up all three ways.", new_page=True)
-    st = hunt_stats(df)
-    pdf.cards([("Ducks in Selected Period", st["total"]), ("Hunts", st["hunts"]),
-               ("Hunter Avg", f"{st['bph']:.2f}" if st["bph"] is not None else "-")], h=18)
-    for key, label in (("location", "Location"), ("season", "Season")):
-        g = group_pivot(df, key, label)
-        pdf.section(f"By {label}", level=1)
-        pdf.table([label, "Hunts", "Ducks", "Hunter Slots", "Birds / Hunter"],
-                  g[[label, "Hunts", "Ducks", "Hunter Slots", "Birds / Hunter"]].values.tolist(),
-                  align=("LEFT", "CENTER", "CENTER", "CENTER", "CENTER"))
-    hp = hunter_pivot(df)
-    pdf.section("By Hunter", level=1)
-    pdf.table(["Hunter", "Hunts", "Ducks", "Birds / Hunter-Day"], hp.values.tolist(),
-              align=("LEFT", "CENTER", "CENTER", "CENTER"))
+    pdf.section("Pivot Summaries", "Rolled up per hunting day by location and by season.", new_page=True)
+    st = hr.period_stats(df)
+    pdf.cards([("Ducks in Selected Period", st["total"]), ("Days Hunted", st["days"]),
+               ("Avg Birds / Day", st["avg_per_day"]), ("Best Day", st["best_day"]), _hd_card(st)], h=18)
+    pdf.section("By Location", "Days Hunted = distinct dates at that location.", level=1)
+    _pivot_table(pdf, "Location", hr.location_pivot(df))
+    pdf.section("By Season", level=1)
+    _pivot_table(pdf, "Season", hr.season_pivot(df))
+    pdf.note("Hunter-Days counts each person once per day (once per day per location in the location table). "
+             "No per-person statistics are reported.")
 
 
 def sec_species_table(pdf: DDReport, df: pd.DataFrame):
@@ -786,6 +719,15 @@ def sec_species_table(pdf: DDReport, df: pd.DataFrame):
     pdf.section("Species Breakdown", level=1)
     rows = [[sp, c, f"{100 * c / total:.1f}%"] for sp, c in sorted(tot.items(), key=lambda kv: -kv[1]) if c]
     pdf.table(["Species", "Birds", "Share"], rows, widths=(60, 30, 30), align=("LEFT", "CENTER", "CENTER"))
+
+
+def sec_daily_table(pdf: DDReport, df: pd.DataFrame):
+    daily = hr.daily_rollup(df)
+    pdf.section("Daily Totals", "One row per hunting day.", level=1)
+    pdf.table(["Date", "Locations", "Hunts", "Hunters", "Ducks"],
+              [[_short_date(r["date"]), r["locations"], int(r["hunts"]), int(r["hunter_count"]), int(r["ducks"])]
+               for _, r in daily.sort_values("date", ascending=False).iterrows()],
+              widths=(26, 90, 16, 18, 18), align=("LEFT", "LEFT", "CENTER", "CENTER", "CENTER"))
 
 
 def sec_wildlife(pdf: DDReport, sdf: pd.DataFrame, new_page=True):
@@ -1047,28 +989,23 @@ def build_history_report(hunts: pd.DataFrame, season: str | None = None) -> byte
     if df.empty:
         pdf.para("No hunts in this period.")
         return bytes(pdf.output())
-    st = hunt_stats(df)
-    pdf.section("Quick Period Stats")
-    pdf.cards([("Ducks in Selected Period", st["total"]), ("Hunts", st["hunts"]),
-               ("Hunter Avg", f"{st['bph']:.2f}" if st["bph"] is not None else "-")], h=18)
-    loc = group_pivot(df, "location", "Location")
-    sea = group_pivot(df, "season", "Season")
+    st = hr.period_stats(df)
+    pdf.section("Quick Period Stats", "Per hunting day - one date counts once, however many places were hunted.")
+    pdf.cards([("Ducks in Selected Period", st["total"]), ("Days Hunted", st["days"]),
+               ("Avg Birds / Day", st["avg_per_day"]), ("Best Day", st["best_day"]), _hd_card(st)], h=18)
+    loc = hr.location_pivot(df)
+    sea = hr.season_pivot(df)
     pdf.chart_pair(chart_bar(list(loc["Location"]), [int(v) for v in loc["Ducks"]], "Ducks by Location"),
                    chart_bar(list(sea["Season"]), [int(v) for v in sea["Ducks"]], "Ducks by Season", color=BROWN))
-    for key, label in (("location", "Location"), ("season", "Season")):
-        g = group_pivot(df, key, label)
-        pdf.section(f"Pivot by {label}", level=1)
-        pdf.table([label, "Hunts", "Ducks", "Hunter Slots", "Birds / Hunter"],
-                  g[[label, "Hunts", "Ducks", "Hunter Slots", "Birds / Hunter"]].values.tolist(),
-                  align=("LEFT", "CENTER", "CENTER", "CENTER", "CENTER"))
+    daily = hr.daily_rollup(df)
+    pdf.chart(chart_line(list(daily["date"]), [int(v) for v in daily["ducks"]], "Ducks per Hunting Day",
+                         labels=list(daily["locations"]), h=2.3))
+    pdf.section("Pivot by Location", "Days Hunted = distinct dates at that location.", level=1)
+    _pivot_table(pdf, "Location", loc)
+    pdf.section("Pivot by Season", level=1)
+    _pivot_table(pdf, "Season", sea)
     sec_species_table(pdf, df)
-    hp = hunter_pivot(df)
-    pdf.section("Pivot by Hunter", "Club-style attribution: each hunter is credited the full day's bag. Names as entered.",
-                new_page=True)
-    pdf.chart(chart_barh(list(hp["Hunter"]), [int(v) for v in hp["Ducks"]], "Ducks on Hunts Attended, by Hunter",
-                         w=7.2, h=min(3.4, 0.22 * len(hp) + 0.9), color=GREEN))
-    pdf.table(["Hunter", "Hunts", "Ducks", "Birds / Hunter-Day"], hp.values.tolist(),
-              align=("LEFT", "CENTER", "CENTER", "CENTER"))
+    sec_daily_table(pdf, df)
     sec_hunt_log(pdf, df)
     return bytes(pdf.output())
 
@@ -1084,7 +1021,7 @@ def build_ebird_report(hunts: pd.DataFrame, season: str | None = None) -> bytes:
         return bytes(pdf.output())
     tot = {k: v for k, v in species_totals(df).items() if v}
     pdf.section("Checklist Summary", "Species totals from the hunt log, formatted like the eBird CSV export.")
-    pdf.cards([("Species", len(tot)), ("Individuals", sum(tot.values())), ("Checklists (hunt days)", len(df)),
+    pdf.cards([("Species", len(tot)), ("Individuals", sum(tot.values())), ("Hunts (checklists)", len(df)), ("Days Hunted", hr.period_stats(df)["days"]),
                ("Locations", df["location"].nunique())])
     items = sorted(tot.items(), key=lambda kv: -kv[1])
     pdf.chart_pair(chart_pie(tot, "Share of Individuals"),
@@ -1127,8 +1064,9 @@ def build_master_report(data: dict, season: str | None = None) -> tuple[bytes, l
              align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(8)
     if not hunts.empty:
-        st = hunt_stats(hunts)
-        pdf.cards([("Total Ducks", st["total"]), ("Hunting Days", st["hunts"]), ("Hunter Avg", f"{st['bph']:.2f}" if st["bph"] else "-"),
+        st = hr.period_stats(hunts)
+        pdf.cards([("Total Ducks", st["total"]), ("Days Hunted", st["days"]),
+                   ("Birds / Hunter-Day", f"{st['avg_per_hunter_day']:.2f}" if st["avg_per_hunter_day"] else "-"),
                    ("Wildlife Surveys", len(sdf)), ("Well Runtime", f"{sum(_run_hours(r) or 0 for r in runs):,.0f} hrs")])
     pdf.add_page()
     pdf.insert_toc_placeholder(_toc, pages=1)
@@ -1209,11 +1147,21 @@ def build_excel_workbook(hunts: pd.DataFrame, season: str | None = None) -> byte
             round(r["daily_total"] / max(len(parse_hunters(r.get("hunters"))), 1), 2), r.get("wind"), r.get("temp_high"),
             r.get("temp_low"), r.get("river_level"), r.get("notes")] + [int(r[SPECIES_COLS[sp]]) for sp in SPECIES]
            for _, r in d.iterrows()], {"Hunters": 60, "Notes": 30, "Date": 12})
-    if len(d):
-        ch = LineChart(); ch.title = "Ducks per Hunt Day"; ch.y_axis.title = "Ducks"; ch.height, ch.width = 7, 16
-        ch.add_data(Reference(ws, min_col=6, min_row=1, max_row=len(d) + 1), titles_from_data=True)
-        ch.set_categories(Reference(ws, min_col=1, min_row=2, max_row=len(d) + 1))
-        ws.add_chart(ch, f"A{len(d) + 4}")
+    ws.cell(row=len(d) + 3, column=1, value="One row per hunt (hunter names as entered on each hunt). "
+                                             "Club totals and trends are per hunting day - see the Daily Totals sheet.")
+
+    daily = hr.daily_rollup(df)
+    wsd = wb.create_sheet("Daily Totals")
+    sheet(wsd, ["Date", "Locations", "Hunts", "Hunters", "Ducks"] + SPECIES,
+          [[r["date"].date(), r["locations"], int(r["hunts"]), int(r["hunter_count"]), int(r["ducks"])] +
+           [int(r[SPECIES_COLS[sp]]) for sp in SPECIES] for _, r in daily.iterrows()],
+          {"Date": 12, "Locations": 30})
+    if len(daily):
+        ch = LineChart(); ch.title = "Ducks per Hunting Day"; ch.y_axis.title = "Ducks"; ch.height, ch.width = 7, 16
+        ch.add_data(Reference(wsd, min_col=5, min_row=1, max_row=len(daily) + 1), titles_from_data=True)
+        ch.set_categories(Reference(wsd, min_col=1, min_row=2, max_row=len(daily) + 1))
+        ch.legend = None
+        wsd.add_chart(ch, f"A{len(daily) + 4}")
 
     tot = sorted(((k, v) for k, v in species_totals(df).items() if v), key=lambda kv: -kv[1])
     ws2 = wb.create_sheet("Species")
@@ -1224,20 +1172,16 @@ def build_excel_workbook(hunts: pd.DataFrame, season: str | None = None) -> byte
         pie.set_categories(Reference(ws2, min_col=1, min_row=2, max_row=len(tot) + 1))
         ws2.add_chart(pie, "D2")
 
-    hp = hunter_pivot(df)
-    ws3 = wb.create_sheet("By Hunter")
-    sheet(ws3, ["Hunter", "Hunts", "Ducks", "Birds / Hunter-Day"], hp.values.tolist(), {"Hunter": 18})
-    loc = group_pivot(df, "location", "Location")
+    loc = hr.location_pivot(df)
     ws4 = wb.create_sheet("By Location")
-    sheet(ws4, ["Location", "Hunts", "Ducks", "Hunter Slots", "Birds / Hunter"],
-          loc[["Location", "Hunts", "Ducks", "Hunter Slots", "Birds / Hunter"]].values.tolist(), {"Location": 16})
-    for wsx, n, title in ((ws3, len(hp), "Ducks on Hunts Attended"), (ws4, len(loc), "Ducks by Location")):
-        if n:
-            b = BarChart(); b.type = "bar" if wsx is ws3 else "col"; b.title = title; b.height, b.width = 8, 14
-            b.add_data(Reference(wsx, min_col=3, min_row=1, max_row=n + 1), titles_from_data=True)
-            b.set_categories(Reference(wsx, min_col=1, min_row=2, max_row=n + 1))
-            b.legend = None
-            wsx.add_chart(b, "G2")
+    pcols = ["Location"] + hr.PIVOT_COLUMNS
+    sheet(ws4, pcols, loc[pcols].values.tolist(), {"Location": 20})
+    if len(loc):
+        b = BarChart(); b.type = "col"; b.title = "Ducks by Location"; b.height, b.width = 8, 14
+        b.add_data(Reference(ws4, min_col=4, min_row=1, max_row=len(loc) + 1), titles_from_data=True)
+        b.set_categories(Reference(ws4, min_col=1, min_row=2, max_row=len(loc) + 1))
+        b.legend = None
+        ws4.add_chart(b, "I2")
     wb.properties.title = f"DD Hunt History - {period}"
     buf = io.BytesIO()
     wb.save(buf)

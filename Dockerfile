@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 ENV MPLBACKEND=Agg MPLCONFIGDIR=/app/.mplconfig
 RUN python -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot"
 
-COPY app.py club_auth.py reports.py login_server.py login.html .
+COPY app.py club_auth.py reports.py hunt_rollup.py login_server.py login.html .
 COPY .streamlit/config.toml /app/.streamlit/config.toml
 COPY dd_logo.png .
 COPY farm_maps ./farm_maps

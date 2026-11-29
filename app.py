@@ -20,6 +20,8 @@ import hashlib
 import requests
 import streamlit.components.v1 as components
 
+import hunt_rollup as rollup
+
 from club_auth import (
     AUTH_COOKIE,
     AUTH_DAYS,
@@ -259,16 +261,6 @@ def build_hunt_history_table(df: pd.DataFrame) -> pd.DataFrame:
         cols.append("Notes")
     return out[cols]
 
-
-def season_birds_per_hunter(df: pd.DataFrame) -> float | None:
-    """Hunter Avg = total ducks / sum of all hunters submitted (hunter-slots) in the filtered set."""
-    if df is None or df.empty:
-        return None
-    total_ducks = float(df["daily_total"].fillna(0).sum())
-    slots = int(df["hunters"].apply(_hunter_count).sum())
-    if slots <= 0:
-        return None
-    return round(total_ducks / slots, 2)
 
 def _hunters_to_sb(hunters: list[str]) -> str:
     return "\n".join(h.strip() for h in hunters if h and h.strip())
@@ -1845,16 +1837,18 @@ def main():
         if selected_season != "All":
             df = df[df["season"] == selected_season]
 
-        total_ducks = int(df["daily_total"].sum())
-        total_hunts = len(df)
-        avg_daily = round(df["daily_total"].mean(), 1) if total_hunts else 0
-        best_day = int(df["daily_total"].max()) if total_hunts else 0
+        # Club rollups are per hunting DAY (one date = one day, however many places were hunted)
+        stats = rollup.period_stats(df)
+        daily = rollup.daily_rollup(df)
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Total Ducks", f"{total_ducks:,}")
-        c2.metric("Hunting Days", total_hunts)
-        c3.metric("Avg Daily Bag", f"{avg_daily}")
-        c4.metric("Best Day", best_day)
+        c1.metric("Total Ducks", f"{stats['total']:,}")
+        c2.metric("Days Hunted", stats["days"])
+        c3.metric("Avg Birds / Day", f"{stats['avg_per_day']}")
+        c4.metric("Best Day", stats["best_day"])
+        if stats["best_date"] is not None:
+            st.caption(f"Best day: {stats['best_date'].strftime('%b')} {stats['best_date'].day} — {stats['best_locations']}. "
+                       "Each number counts a whole day, however many places were hunted.")
 
         st.divider()
         st.subheader("📊 Species Distribution")
@@ -1869,32 +1863,13 @@ def main():
             st.write("No species data.")
 
         st.subheader("🕒 Recent Activity")
-        # Select relevant columns + all species counts
-        species_cols_list = list(SPECIES_COLS.values())
-        cols_to_get = ["date", "location", "daily_total", "hunters"] + species_cols_list
-        recent = df.head(5)[cols_to_get].copy()
-
-        def get_top_species(row):
-            max_count = 0
-            top_sp = ""
-            for sp in SPECIES:
-                col = SPECIES_COLS[sp]
-                if col in row.index and pd.notna(row[col]) and row[col] > max_count:
-                    max_count = row[col]
-                    top_sp = sp
-            if max_count > 0:
-                return f"{top_sp} {int(max_count)}"
-            return "—"
-
-        recent["Top Species"] = recent.apply(get_top_species, axis=1)
-
-        # Format date as "Dec. 6"
-        recent["Date"] = pd.to_datetime(recent["date"]).dt.strftime("%b ") + pd.to_datetime(recent["date"]).dt.day.astype(str)
-
-        # Final columns for display
-        recent = recent[["Date", "location", "daily_total", "hunters", "Top Species"]].copy()
-        recent.columns = ["Date", "Location", "Ducks", "Hunters", "Top Species"]
+        recent = rollup.recent_days(daily, 5).copy()
+        recent["Top Species"] = recent.apply(rollup.top_species_label, axis=1)
+        recent["Date"] = recent["date"].dt.strftime("%b ") + recent["date"].dt.day.astype(str)
+        recent = recent[["Date", "locations", "hunts", "hunter_count", "ducks", "Top Species"]].copy()
+        recent.columns = ["Date", "Locations", "Hunts", "Hunters", "Ducks", "Top Species"]
         st.dataframe(recent, use_container_width=True, hide_index=True)
+        st.caption("One row per day. Ducks are the day's combined total; Hunters counts each person once per day.")
 
     # ========== SUBMIT ==========
     elif page == "Submit Hunting Report":
@@ -2018,8 +1993,15 @@ def main():
 
             try:
                 new_id = add_hunt(data, hunters_list)
-                daily_total = sum(species_counts.values())
-                st.success(f"🎉 Hunt #{new_id} saved! Daily total: {daily_total} ducks")
+                hunt_total = sum(species_counts.values())
+                st.success(f"🎉 Hunt #{new_id} saved! Hunt total: {hunt_total} ducks")
+                try:
+                    day_df = get_all_hunts_df()
+                    day_df = day_df[day_df["date"].dt.strftime("%Y-%m-%d") == data["date"]]
+                    if len(day_df) > 1:
+                        st.info(f"Day total: {int(day_df['daily_total'].sum())} from {len(day_df)} hunts on {data['date']}")
+                except Exception:
+                    pass
 
                 # Flying ducks animation (replaces default balloons)
                 st.markdown("""
@@ -2673,26 +2655,24 @@ def main():
         if sel_season != "All":
             df = df[df["season"] == sel_season]
 
+        daily = rollup.daily_rollup(df)
+
         st.subheader("Daily Bag Trend")
-        df_sorted = df.sort_values("date")
-        fig = px.line(df_sorted, x="date", y="daily_total", markers=True, hover_data=["location"],
-                      title="Ducks per Hunt Day")
+        daily_plot = daily.rename(columns={"ducks": "Ducks", "date": "Date", "locations": "Locations", "hunts": "Hunts"})
+        fig = px.line(daily_plot, x="Date", y="Ducks", markers=True, hover_data=["Locations", "Hunts"],
+                      title="Ducks per Hunting Day")
         st.plotly_chart(fig, use_container_width=True)
 
         st.subheader("🏆 Top 5 Days")
-        top = df.nlargest(5, "daily_total")[["date", "location", "daily_total", "hunters"]].copy()
-        top["date"] = pd.to_datetime(top["date"]).dt.strftime("%b. %d")
+        top = rollup.top_days(daily, 5).copy()
+        top["date"] = top["date"].dt.strftime("%b. %d")
+        top = top[["date", "locations", "hunts", "hunter_count", "ducks"]]
+        top.columns = ["Date", "Locations", "Hunts", "Hunters", "Ducks"]
         st.dataframe(top, hide_index=True, use_container_width=True)
 
         st.subheader("Weekly Totals")
-        dates = pd.to_datetime(df_sorted["date"], errors="coerce")
-        df_sorted = df_sorted.copy()
-        df_sorted["date"] = dates
-        df_sorted["week_start"] = dates - pd.to_timedelta(dates.dt.dayofweek, unit="D")
-        weekly = df_sorted.groupby("week_start")["daily_total"].sum().reset_index()
-        weekly = weekly.sort_values("week_start")
-        weekly["Week"] = weekly["week_start"].dt.strftime("Week of %b %d")
-        fig_bar = px.bar(weekly, x="Week", y="daily_total", text_auto=True, title="Ducks by Week")
+        weekly = rollup.weekly_rollup(daily).rename(columns={"ducks": "Ducks", "days": "Days Hunted"})
+        fig_bar = px.bar(weekly, x="Week", y="Ducks", text_auto=True, hover_data=["Days Hunted"], title="Ducks by Week")
         st.plotly_chart(fig_bar, use_container_width=True)
 
     # ========== REPORTS ==========
@@ -2750,7 +2730,7 @@ def main():
 
         st.divider()
         st.subheader("📋 Hunt History Pivot")
-        st.caption("Full hunt log for the selected season — click any column header to sort. Use the pivot below to roll up by location, season, or hunter.")
+        st.caption("Full hunt log for the selected season — click any column header to sort. Use the pivot below to roll up by location or season (per hunting day).")
 
         history = build_hunt_history_table(df)
         st.dataframe(
@@ -2769,55 +2749,22 @@ def main():
         )
 
         st.subheader("🔁 Pivot summary")
-        group_by = st.selectbox("Group by", ["Location", "Season", "Hunter"], key="reports_pivot_group")
-        if group_by == "Hunter":
-            rows = []
-            for _, r in df.iterrows():
-                ducks = int(r.get("daily_total") or 0)
-                names = _parse_hunters_field(r.get("hunters"))
-                if not names:
-                    continue
-                for name in names:
-                    rows.append({"Hunter": name, "Ducks": ducks, "Hunts": 1})
-            if rows:
-                pivot = pd.DataFrame(rows).groupby("Hunter", as_index=False).agg(
-                    Hunts=("Hunts", "sum"),
-                    Ducks=("Ducks", "sum"),
-                )
-                # Per-hunter birds average across hunts they attended:
-                # Ducks here sums full-day bags for each hunt they were on (club-style attribution).
-                pivot["Birds / Hunter-Day"] = (pivot["Ducks"] / pivot["Hunts"]).round(2)
-                pivot = pivot.sort_values("Ducks", ascending=False)
-            else:
-                pivot = pd.DataFrame(columns=["Hunter", "Hunts", "Ducks", "Birds / Hunter-Day"])
-        else:
-            key = "location" if group_by == "Location" else "season"
-            label = group_by
-            tmp = df.copy()
-            tmp["_group"] = tmp[key].fillna("—")
-            tmp["_hunters_n"] = tmp["hunters"].apply(_hunter_count)
-            grouped = tmp.groupby("_group", as_index=False).agg(
-                Hunts=("date", "count"),
-                Ducks=("daily_total", "sum"),
-                Hunter_Slots=("_hunters_n", "sum"),
-            )
-            grouped = grouped.rename(columns={"_group": label, "Hunter_Slots": "Hunter Slots"})
-            grouped["Ducks"] = grouped["Ducks"].fillna(0).astype(int)
-            grouped["Birds / Hunter"] = grouped.apply(
-                lambda r: round(float(r["Ducks"]) / float(r["Hunter Slots"]), 2) if r["Hunter Slots"] else None,
-                axis=1,
-            )
-            pivot = grouped.sort_values("Ducks", ascending=False)
-
+        st.caption("Rolled up per hunting day: Days Hunted counts distinct dates; Hunter-Days counts each person once per day.")
+        group_by = st.selectbox("Group by", ["Location", "Season"], key="reports_pivot_group")
+        pivot = rollup.location_pivot(df) if group_by == "Location" else rollup.season_pivot(df)
         st.dataframe(pivot, use_container_width=True, hide_index=True)
 
         st.subheader("Quick Period Stats")
         if not df.empty:
-            bph = season_birds_per_hunter(df)
+            qs = rollup.period_stats(df)
             m1, m2, m3 = st.columns(3)
-            m1.metric("Ducks in Selected Period", int(df["daily_total"].sum()))
-            m2.metric("Hunts", len(df))
-            m3.metric("Hunter Avg", f"{bph:.2f}" if bph is not None else "—")
+            m1.metric("Ducks in Selected Period", qs["total"])
+            m2.metric("Days Hunted", qs["days"])
+            m3.metric("Avg Birds / Day", qs["avg_per_day"])
+            m4, m5, m6 = st.columns(3)
+            m4.metric("Best Day", qs["best_day"])
+            m5.metric("Hunter-Days", qs["hunter_days"])
+            m6.metric("Avg Birds / Hunter-Day", f"{qs['avg_per_hunter_day']:.2f}" if qs["avg_per_hunter_day"] is not None else "—")
 
     # ========== MANAGE ==========
     elif page == "Manage Data":
