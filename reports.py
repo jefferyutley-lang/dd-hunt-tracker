@@ -467,9 +467,15 @@ class DDReport(FPDF):
             self.cell(w - 6, 8, clean(value))
             if sub:
                 self.set_xy(x + 4, y + h - 5.5)
-                self.set_font("Helvetica", "", 6.8)
                 self.set_text_color(*_rgb(BROWN))
-                self.cell(w - 6, 4, clean(sub))
+                txt, fsz = clean(str(sub)), 6.8
+                self.set_font("Helvetica", "", fsz)
+                while self.get_string_width(txt) > w - 6 and fsz > 5.4:   # shrink to fit the card
+                    fsz -= 0.4
+                    self.set_font("Helvetica", "", fsz)
+                while self.get_string_width(txt) > w - 6 and len(txt) > 4:
+                    txt = txt[:-2].rstrip(", -") + ".."
+                self.cell(w - 6, 4, txt)
         self.set_y(y + h + 4)
 
     def chart(self, png: io.BytesIO, w=None, x=None):
@@ -601,9 +607,15 @@ def _short_date(d) -> str:
 
 
 # ---------------- report sections (shared by every report) ----------------
-def _hd_card(st: dict):
-    return ("Birds / Hunter-Day", f"{st['avg_per_hunter_day']:.2f}" if st["avg_per_hunter_day"] is not None else "-",
-            f"{st['hunter_days']} hunter-days")
+def _best_day_card(st: dict):
+    d = st.get("best_date")
+    sub = f"{d.strftime('%b')} {d.day} - {st.get('best_locations') or ''}".strip(" -") if d is not None else ""
+    return ("Best Day", st["best_day"], sub)
+
+
+def _best_hunt_card(st: dict):
+    """Single best hunt (one hunt row, never combined with other hunts that day)."""
+    return ("Best Hunt", st["best_hunt_ducks"], hr.best_hunt_caption(st).replace("\u2014", "-"))
 
 
 def sec_dashboard(pdf: DDReport, df: pd.DataFrame, period: str):
@@ -611,7 +623,7 @@ def sec_dashboard(pdf: DDReport, df: pd.DataFrame, period: str):
     daily = hr.daily_rollup(df)
     pdf.section("Dashboard", f"Season: {period}. Everything below is per hunting day - one date counts once, however many places were hunted.")
     pdf.cards([("Total Ducks", f"{st['total']:,}"), ("Days Hunted", st["days"]),
-               ("Avg Birds / Day", st["avg_per_day"]), ("Best Day", st["best_day"]), _hd_card(st)])
+               ("Avg Birds / Day", st["avg_per_day"]), _best_day_card(st), _best_hunt_card(st)])
     tot = species_totals(df)
     nz = {k: v for k, v in tot.items() if v}
     if nz:
@@ -704,7 +716,7 @@ def sec_pivots(pdf: DDReport, df: pd.DataFrame):
     pdf.section("Pivot Summaries", "Rolled up per hunting day by location and by season.", new_page=True)
     st = hr.period_stats(df)
     pdf.cards([("Ducks in Selected Period", st["total"]), ("Days Hunted", st["days"]),
-               ("Avg Birds / Day", st["avg_per_day"]), ("Best Day", st["best_day"]), _hd_card(st)], h=18)
+               ("Avg Birds / Day", st["avg_per_day"]), _best_day_card(st), _best_hunt_card(st)], h=18)
     pdf.section("By Location", "Days Hunted = distinct dates at that location.", level=1)
     _pivot_table(pdf, "Location", hr.location_pivot(df))
     pdf.section("By Season", level=1)
@@ -992,7 +1004,7 @@ def build_history_report(hunts: pd.DataFrame, season: str | None = None) -> byte
     st = hr.period_stats(df)
     pdf.section("Quick Period Stats", "Per hunting day - one date counts once, however many places were hunted.")
     pdf.cards([("Ducks in Selected Period", st["total"]), ("Days Hunted", st["days"]),
-               ("Avg Birds / Day", st["avg_per_day"]), ("Best Day", st["best_day"]), _hd_card(st)], h=18)
+               ("Avg Birds / Day", st["avg_per_day"]), _best_day_card(st), _best_hunt_card(st)], h=18)
     loc = hr.location_pivot(df)
     sea = hr.season_pivot(df)
     pdf.chart_pair(chart_bar(list(loc["Location"]), [int(v) for v in loc["Ducks"]], "Ducks by Location"),
@@ -1066,8 +1078,7 @@ def build_master_report(data: dict, season: str | None = None) -> tuple[bytes, l
     if not hunts.empty:
         st = hr.period_stats(hunts)
         pdf.cards([("Total Ducks", st["total"]), ("Days Hunted", st["days"]),
-                   ("Birds / Hunter-Day", f"{st['avg_per_hunter_day']:.2f}" if st["avg_per_hunter_day"] else "-"),
-                   ("Wildlife Surveys", len(sdf)), ("Well Runtime", f"{sum(_run_hours(r) or 0 for r in runs):,.0f} hrs")])
+                   ("Avg Birds / Day", st["avg_per_day"]), _best_day_card(st), _best_hunt_card(st)])
     pdf.add_page()
     pdf.insert_toc_placeholder(_toc, pages=1)
 

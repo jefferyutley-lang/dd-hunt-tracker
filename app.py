@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 import os
+import threading
 import json
 import secrets
 import hashlib
@@ -21,6 +22,7 @@ import requests
 import streamlit.components.v1 as components
 
 import hunt_rollup as rollup
+import weather_fill
 
 from club_auth import (
     AUTH_COOKIE,
@@ -551,6 +553,27 @@ def add_hunt(data: dict, hunters: list[str]) -> int:
     return hunt_id
 
 
+def notify_new_hunt_async(hunt_id: int, submitter: str) -> None:
+    """Tell the in-container push service a hunt was saved (fire and forget; never blocks or fails the form).
+    The service builds a name-free message, dedupes per hunt id and applies the audience flag."""
+    if not use_supabase():
+        return
+
+    def _post():
+        try:
+            import json as _json
+            import urllib.request as _rq
+
+            req = _rq.Request("http://127.0.0.1:8502/internal/hunt-logged",
+                              data=_json.dumps({"hunt_id": int(hunt_id), "submitter": submitter}).encode(),
+                              headers={"Content-Type": "application/json"}, method="POST")
+            _rq.urlopen(req, timeout=5).read()
+        except Exception:
+            pass
+
+    threading.Thread(target=_post, daemon=True).start()
+
+
 def get_hunt_details(hunt_id: int) -> dict:
     if use_supabase():
         client = get_supabase_client()
@@ -694,26 +717,28 @@ def load_sample_data() -> bool:
 
 # ---------------- AUTO-FILL HELPERS (River + Weather) ----------------
 def get_river_level_usgs(target_date: date) -> str | None:
-    """Fetch daily gage height (ft) for New Madrid USGS site 07024175 (Mississippi River)."""
+    """Gage height (ft) for New Madrid USGS site 07024175 (Mississippi River) on the hunt date.
+    The daily-values service has no gage-height series for this site, so the instantaneous readings for
+    that club-local day are averaged (the old daily-only lookup always came back empty)."""
     try:
-        start = target_date.isoformat()
-        end = target_date.isoformat()
-        url = (
-            "https://waterservices.usgs.gov/nwis/dv/"
-            f"?format=json&sites=07024175&parameterCd=00065&startDT={start}&endDT={end}"
+        resp = requests.get(
+            "https://waterservices.usgs.gov/nwis/dv/",
+            params={"format": "json", "sites": "07024175", "parameterCd": "00065",
+                    "startDT": target_date.isoformat(), "endDT": target_date.isoformat()},
+            timeout=12,
         )
-        resp = requests.get(url, timeout=12)
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        ts = data.get("value", {}).get("timeSeries", [])
-        if not ts:
-            return None
-        values = ts[0].get("values", [{}])[0].get("value", [])
-        if not values:
-            return None
-        val = float(values[0]["value"])
-        return f"{val:.1f} ft"
+        val = weather_fill.usgs_mean_ft(resp.json()) if resp.status_code == 200 else None
+        if val is None:
+            start = datetime.combine(target_date, datetime.min.time(), tzinfo=CLUB_TZ)
+            end = start + timedelta(days=1) - timedelta(minutes=1)
+            resp = requests.get(
+                "https://waterservices.usgs.gov/nwis/iv/",
+                params={"format": "json", "sites": "07024175", "parameterCd": "00065",
+                        "startDT": start.isoformat(timespec="minutes"), "endDT": end.isoformat(timespec="minutes")},
+                timeout=15,
+            )
+            val = weather_fill.usgs_mean_ft(resp.json()) if resp.status_code == 200 else None
+        return f"{val:.1f} ft" if val is not None else None
     except Exception:
         return None
 
@@ -1714,6 +1739,108 @@ def show_login():
 
 
 # ---------------- MAIN APP ----------------
+def render_today_numbers(df: pd.DataFrame) -> None:
+    """Phone-first 'Today' card: today as ONE hunting day + season to date. Counts only, no names."""
+    import html as _html
+
+    today = club_today()
+    t = rollup.today_summary(df, today)
+
+    def cell(label: str, value, sub: str = "", wide: bool = False, big: bool = False) -> str:
+        span = "grid-column: span 2;" if wide else ""
+        size = "2.6rem" if big else "1.7rem"
+        sub_html = f'<div style="font-size:.78rem;color:#84603A;margin-top:2px">{_html.escape(sub)}</div>' if sub else ""
+        return (f'<div style="{span}background:#fff;border:1px solid #c5c0b0;border-left:4px solid #1B3A2A;'
+                f'border-radius:10px;padding:8px 12px">'
+                f'<div style="font-size:.75rem;color:#4a5c52;text-transform:uppercase;letter-spacing:.04em">{_html.escape(label)}</div>'
+                f'<div style="font-size:{size};font-weight:700;color:#1B3A2A;line-height:1.15">{_html.escape(str(value))}</div>{sub_html}</div>')
+
+    day_name = f"{today.strftime('%A, %b')} {today.day}"
+    if t["has_today"]:
+        hunts = t["today_hunts"]
+        sub = f"{hunts} hunt{'s' if hunts != 1 else ''} · {t['today_locations']} · top: {t['today_top_species']}"
+        cells = [cell("Ducks today", t["today_ducks"], sub, wide=True, big=True)]
+    else:
+        cells = [cell("Ducks today", 0, "No hunt logged yet today", wide=True, big=True)]
+    best_day_sub = (f"{t['best_date'].strftime('%b')} {t['best_date'].day} — {t['best_locations']}"
+                    if t["best_date"] is not None else "")
+    best_hunt_sub = rollup.best_hunt_caption({"best_hunt_ducks": t["best_hunt_ducks"], "best_hunt_location": t["best_hunt_location"],
+                                              "best_hunt_date": t["best_hunt_date"]})
+    cells += [
+        cell("Season total", f"{t['season_total']:,}", f"Season {t['season']}"),
+        cell("Days hunted", t["season_days"]),
+        cell("Avg birds / day", t["season_avg"]),
+        cell("Best day", t["best_day"], best_day_sub),
+        cell("Best hunt", t["best_hunt_ducks"], best_hunt_sub),
+    ]
+    st.markdown(
+        f'<div id="dd-today" style="background:#F7F4EA;border:1px solid #c5c0b0;border-radius:14px;padding:12px 12px 14px 12px;margin:4px 0 14px 0">'
+        f'<div style="font-size:1.15rem;font-weight:700;color:#1B3A2A;margin:0 2px 8px 2px">📅 Today — {_html.escape(day_name)}</div>'
+        f'<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">{"".join(cells)}</div>'
+        f'<div style="font-size:.78rem;color:#4a5c52;margin:8px 2px 0 2px">One date = one hunting day, however many places were hunted. '
+        f'<a href="/notifications" target="_self" style="color:#1B3A2A;font-weight:600">🔔 Notifications</a></div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_harvest_vs_weather(df: pd.DataFrame) -> None:
+    """Harvest vs weather: per day (charts) and per hunt (table). Counts only, no hunter names.
+    Hunts with missing / unverified weather are flagged and left out of the charts, never guessed."""
+    st.subheader("🌤️ Harvest vs. Weather")
+    h = rollup.weather_per_hunt(df)
+    wd = rollup.weather_daily(df)
+    if h.empty:
+        st.info("No hunts to compare yet.")
+        return
+    st.caption("Each point is one hunting day (all hunts that day combined). Weather is the hunt report's own wind, "
+               "high/low, river and rain, averaged across that day's hunts. The form's untouched 50°/35° counts as missing.")
+    flagged = h[h["missing"] != ""]
+    if len(flagged):
+        with st.expander(f"⚠️ {len(flagged)} of {len(h)} hunts have missing or unverified weather (left out of those charts)"):
+            fl = flagged.copy()
+            fl["Date"] = fl["date"].dt.strftime("%b ") + fl["date"].dt.day.astype(str)
+            st.dataframe(fl[["id", "Date", "location", "ducks", "missing"]].rename(
+                columns={"id": "Hunt #", "location": "Location", "ducks": "Ducks", "missing": "Missing"}),
+                hide_index=True, use_container_width=True)
+            st.caption("Open View Hunt History to add or correct weather on a hunt.")
+    show = wd.copy()
+    show["Date"] = show["date"].dt.strftime("%b ") + show["date"].dt.day.astype(str)
+    show = show[["Date", "locations", "hunts", "ducks", "high", "low", "wind_mph", "wind_dir", "river_ft", "rain", "missing"]]
+    show.columns = ["Date", "Locations", "Hunts", "Ducks", "High °F", "Low °F", "Wind mph", "Wind dir", "River ft", "Rain in", "Missing"]
+    st.dataframe(show, hide_index=True, use_container_width=True)
+
+    metrics = [("🌡️ Temperature", "high", "High °F"), ("💨 Wind", "wind_mph", "Wind (mph)"),
+               ("🌧️ Rain", "rain", "Rain (inches)"), ("🌊 River", "river_ft", "River (ft)")]
+    tabs = st.tabs([m[0] for m in metrics])
+    for tab, (_, col, label) in zip(tabs, metrics):
+        with tab:
+            d = wd.dropna(subset=[col]).copy()
+            if d.empty:
+                st.info(f"No days with a verified {label.split(' (')[0].lower()} reading yet.")
+                continue
+            d["Date"] = d["date"].dt.strftime("%b ") + d["date"].dt.day.astype(str)
+            fig = px.scatter(d, x=col, y="ducks", text="Date", hover_data=["locations", "hunts"],
+                             labels={col: label, "ducks": "Ducks (day total)"}, title=f"Ducks per day vs {label}")
+            fig.update_traces(textposition="top center", marker={"size": 11, "color": "#1B3A2A"})
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption(f"{len(d)} of {len(wd)} days have this reading. With only a handful of days, treat it as a hint, not a rule.")
+            if col == "wind_mph":
+                dd = wd.dropna(subset=["wind_dir"])
+                if not dd.empty:
+                    by = dd.groupby("wind_dir").agg(avg=("ducks", "mean"), days=("date", "count")).reset_index()
+                    by["avg"] = by["avg"].round(1)
+                    figd = px.bar(by, x="wind_dir", y="avg", text="days", labels={"wind_dir": "Wind direction", "avg": "Avg ducks / day"},
+                                  title="Average ducks per day by wind direction (label = days)")
+                    st.plotly_chart(figd, use_container_width=True)
+    with st.expander("Per-hunt weather and ducks"):
+        ph = h.copy()
+        ph["Date"] = ph["date"].dt.strftime("%b ") + ph["date"].dt.day.astype(str)
+        ph["High/Low"] = ph.apply(lambda r: f"{int(r['high'])}/{int(r['low'])}" if r["temps_ok"] else "—", axis=1)
+        st.dataframe(ph[["id", "Date", "location", "ducks", "wind_text", "High/Low", "river_ft", "rain", "missing"]].rename(
+            columns={"id": "Hunt #", "location": "Location", "ducks": "Ducks", "wind_text": "Wind", "river_ft": "River ft",
+                     "rain": "Rain in", "missing": "Missing"}), hide_index=True, use_container_width=True)
+
+
 def gather_report_data() -> dict:
     """Live data for reports.py, from the same getters the pages use."""
     runs = get_well_runs()
@@ -1827,6 +1954,10 @@ def main():
         st.caption("Your digital hunting journal • Track • Analyze • Remember every flight")
 
         df = get_all_hunts_df()
+        try:
+            render_today_numbers(df)
+        except Exception as exc:  # never let the Today card take the dashboard down
+            st.caption(f"Today's numbers are unavailable right now ({type(exc).__name__}).")
         if df.empty:
             st.info("No hunts yet. Submit your first report or load sample data in Manage Data.")
             return
@@ -1841,14 +1972,18 @@ def main():
         stats = rollup.period_stats(df)
         daily = rollup.daily_rollup(df)
 
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3 = st.columns(3)
         c1.metric("Total Ducks", f"{stats['total']:,}")
         c2.metric("Days Hunted", stats["days"])
         c3.metric("Avg Birds / Day", f"{stats['avg_per_day']}")
+        c4, c5 = st.columns(2)
         c4.metric("Best Day", stats["best_day"])
         if stats["best_date"] is not None:
-            st.caption(f"Best day: {stats['best_date'].strftime('%b')} {stats['best_date'].day} — {stats['best_locations']}. "
-                       "Each number counts a whole day, however many places were hunted.")
+            c4.caption(f"{stats['best_date'].strftime('%b')} {stats['best_date'].day} — {stats['best_locations']} (whole day)")
+        c5.metric("Best Hunt", stats["best_hunt_ducks"])
+        if stats["best_hunt_ducks"]:
+            c5.caption(f"{rollup.best_hunt_caption(stats)} (one hunt)")
+        st.caption("Days count a whole day, however many places were hunted. Best Hunt is the single biggest hunt report.")
 
         st.divider()
         st.subheader("📊 Species Distribution")
@@ -1902,9 +2037,18 @@ def main():
             "Use Auto Weather for river level, temp, and wind — you can still edit everything below."
         )
 
+        st.caption("Wind, high/low and river level left blank (or high/low left at 50/35) are filled from the farm for the hunt date when you save.")
         col_date, col_btn = st.columns([1.8, 2.2])
         with col_date:
             hunt_date = st.date_input("Hunt Date *", value=club_today(), key="hunt_date_input")
+        # A different hunt date starts from a clean slate so one day's weather is never carried onto another day
+        if st.session_state.get("weather_form_date") != hunt_date:
+            st.session_state.auto_wind = ""
+            st.session_state.auto_river_level = ""
+            st.session_state.auto_temp_high = 50
+            st.session_state.auto_temp_low = 35
+            st.session_state.weather_tapped_date = None
+            st.session_state.weather_form_date = hunt_date
         with col_btn:
             if st.button("🔄 Auto Weather", use_container_width=True, type="secondary"):
                 with st.spinner("Contacting New Madrid gauge + Open-Meteo for your farm..."):
@@ -1920,6 +2064,7 @@ def main():
                         st.session_state.auto_wind = weather["wind"]
                         st.session_state.auto_temp_high = weather["temp_high"]
                         st.session_state.auto_temp_low = weather["temp_low"]
+                        st.session_state.weather_tapped_date = hunt_date
                         updated.append("Weather (temp + wind)")
                     # Prefer rain-only helper (correct inches); fall back to weather dict
                     if rain_only is not None:
@@ -1991,10 +2136,30 @@ def main():
             for sp in SPECIES:
                 data[SPECIES_COLS[sp]] = species_counts.get(sp, 0)
 
+            # Same sources as the Auto Weather button, but only blank fields are filled (typed values are never overwritten).
+            # A failed lookup never blocks the save.
+            weather_filled, weather_missing = [], []
+            _hd = st.session_state.hunt_date_input
+            try:
+                with st.spinner("Filling blank weather from the farm..."):
+                    data, weather_filled, weather_missing = weather_fill.fill_blank_weather(
+                        data,
+                        lambda: get_weather_open_meteo(_hd),
+                        lambda: get_river_level_usgs(_hd),
+                        auto_weather_tapped=(st.session_state.get("weather_tapped_date") == _hd),
+                    )
+            except Exception:
+                pass
+
             try:
                 new_id = add_hunt(data, hunters_list)
+                notify_new_hunt_async(new_id, st.session_state.username)
                 hunt_total = sum(species_counts.values())
                 st.success(f"🎉 Hunt #{new_id} saved! Hunt total: {hunt_total} ducks")
+                if weather_filled:
+                    st.info("Filled from the farm for " + data["date"] + ": " + ", ".join(weather_filled) + ".")
+                if weather_missing:
+                    st.caption("Couldn't load " + ", ".join(weather_missing) + " for this date, so it was saved as entered. You can add it later from View Hunt History.")
                 try:
                     day_df = get_all_hunts_df()
                     day_df = day_df[day_df["date"].dt.strftime("%Y-%m-%d") == data["date"]]
@@ -2031,10 +2196,15 @@ def main():
 </div>
 """, unsafe_allow_html=True)
 
-                # Clear auto-fill values after successful submit so next entry starts fresh
-                for key in ["auto_river_level", "auto_wind", "auto_temp_high", "auto_temp_low"]:
-                    if key in st.session_state:
-                        del st.session_state[key]
+                # Keep this hunt date's weather in the form so a second hunt starts with the day's wind / temps / river
+                # (instead of blank wind + 50/35). A new hunt date resets it (see weather_form_date above).
+                st.session_state.auto_wind = data.get("wind") or ""
+                st.session_state.auto_river_level = data.get("river_level") or ""
+                st.session_state.auto_temp_high = int(data.get("temp_high", 50))
+                st.session_state.auto_temp_low = int(data.get("temp_low", 35))
+                st.session_state.auto_rainfall = float(data.get("rainfall", 0.0) or 0.0)
+                if "High/Low" in weather_filled:
+                    st.session_state.weather_tapped_date = _hd   # temps now came from the farm (even if 50/35): not the untouched default
             except Exception as e:
                 st.error(f"Save failed: {e}")
 
@@ -2675,6 +2845,12 @@ def main():
         fig_bar = px.bar(weekly, x="Week", y="Ducks", text_auto=True, hover_data=["Days Hunted"], title="Ducks by Week")
         st.plotly_chart(fig_bar, use_container_width=True)
 
+        st.divider()
+        try:
+            render_harvest_vs_weather(df)
+        except Exception as exc:
+            st.caption(f"Harvest vs. weather is unavailable right now ({type(exc).__name__}).")
+
     # ========== REPORTS ==========
     elif page == "Reports & Exports":
         st.title("📊 Reports & Exports")
@@ -2761,10 +2937,13 @@ def main():
             m1.metric("Ducks in Selected Period", qs["total"])
             m2.metric("Days Hunted", qs["days"])
             m3.metric("Avg Birds / Day", qs["avg_per_day"])
-            m4, m5, m6 = st.columns(3)
+            m4, m5 = st.columns(2)
             m4.metric("Best Day", qs["best_day"])
-            m5.metric("Hunter-Days", qs["hunter_days"])
-            m6.metric("Avg Birds / Hunter-Day", f"{qs['avg_per_hunter_day']:.2f}" if qs["avg_per_hunter_day"] is not None else "—")
+            if qs["best_date"] is not None:
+                m4.caption(f"{qs['best_date'].strftime('%b')} {qs['best_date'].day} — {qs['best_locations']}")
+            m5.metric("Best Hunt", qs["best_hunt_ducks"])
+            if qs["best_hunt_ducks"]:
+                m5.caption(rollup.best_hunt_caption(qs))
 
     # ========== MANAGE ==========
     elif page == "Manage Data":

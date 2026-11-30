@@ -113,8 +113,40 @@ def _avg_per_hunter_day(daily: pd.DataFrame):
     return round(float(listed["ducks"].sum()) / hd, 2) if hd else None
 
 
+def best_hunt(df: pd.DataFrame) -> dict:
+    """The single hunt row with the most ducks. Hunts are NEVER combined, even when the
+    same blind was hunted twice on one date. Ties: most recent date, then higher id."""
+    empty = {"best_hunt_ducks": 0, "best_hunt_location": "", "best_hunt_date": None, "best_hunt_id": None}
+    if df is None or len(df) == 0:
+        return empty
+    d = _clean_dates(df)
+    cols = [c for c in SPECIES_COLS.values() if c in d.columns]
+    if d.empty or not cols:
+        return empty
+    d = d.copy()
+    d["_ducks"] = d[cols].fillna(0).sum(axis=1).astype(int)
+    d["_id"] = pd.to_numeric(d["id"], errors="coerce").fillna(-1) if "id" in d.columns else -1
+    row = d.sort_values(["_ducks", "date", "_id"], ascending=[False, False, False]).iloc[0]
+    return {
+        "best_hunt_ducks": int(row["_ducks"]),
+        "best_hunt_location": str(row.get("location") or "").strip(),
+        "best_hunt_date": row["date"],
+        "best_hunt_id": None if row["_id"] == -1 else int(row["_id"]),
+    }
+
+
+def best_hunt_caption(st: dict) -> str:
+    """'South Block - Nov 27' (empty when there is no hunt)."""
+    d = st.get("best_hunt_date")
+    if d is None or not st.get("best_hunt_ducks"):
+        return ""
+    loc = st.get("best_hunt_location") or ""
+    day = f"{d.strftime('%b')} {d.day}"
+    return f"{loc} \u2014 {day}" if loc else day
+
+
 def period_stats(df: pd.DataFrame) -> dict:
-    """Club-level stats for a period, per hunting day."""
+    """Club-level stats for a period, per hunting day (plus the single best hunt)."""
     daily = daily_rollup(df)
     days = len(daily)
     ducks = int(daily["ducks"].sum()) if days else 0
@@ -134,6 +166,39 @@ def period_stats(df: pd.DataFrame) -> dict:
         "best_locations": best_locs,
         "hunter_days": int(daily["hunter_count"].sum()) if days else 0,
         "avg_per_hunter_day": _avg_per_hunter_day(daily) if days else None,
+        **best_hunt(df),
+    }
+
+
+def season_label(d) -> str:
+    """Duck season label for a date, e.g. 2026-11-29 -> '2026-2027' (same rule as the app)."""
+    return f"{d.year}-{d.year + 1}" if d.month >= 9 else f"{d.year - 1}-{d.year}"
+
+
+def today_summary(df: pd.DataFrame, today) -> dict:
+    """Numbers for the Today section: today as ONE hunting day + season to date.
+    No hunter names - only counts. `today` is the club-local date."""
+    today = pd.Timestamp(today).normalize()
+    season = season_label(today)
+    empty = pd.DataFrame() if df is None else df
+    if len(empty) and "season" in empty.columns:
+        sdf = empty[empty["season"] == season]
+    else:
+        sdf = empty
+    daily = daily_rollup(sdf) if len(sdf) else daily_rollup(pd.DataFrame())
+    row = daily[daily["date"] == today]
+    has = len(row) > 0
+    r = row.iloc[0] if has else None
+    stats = period_stats(sdf)
+    return {
+        "today": today, "season": season, "has_today": has,
+        "today_ducks": int(r["ducks"]) if has else 0,
+        "today_hunts": int(r["hunts"]) if has else 0,
+        "today_locations": r["locations"] if has else "",
+        "today_top_species": top_species_label(r) if has else "-",
+        "season_total": stats["total"], "season_days": stats["days"], "season_avg": stats["avg_per_day"],
+        "best_day": stats["best_day"], "best_date": stats["best_date"], "best_locations": stats["best_locations"],
+        **{k: stats[k] for k in ("best_hunt_ducks", "best_hunt_location", "best_hunt_date", "best_hunt_id")},
     }
 
 
@@ -223,3 +288,99 @@ def season_pivot(df: pd.DataFrame) -> pd.DataFrame:
                                                   int(g["hunter_count"].sum()), int(listed["ducks"].sum()))})
     res = pd.DataFrame(out, columns=cols)
     return res.sort_values("Season", ascending=False).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- harvest vs weather
+# Weather is stored per hunt (free-text wind / river). These helpers parse it and roll it up.
+# Counts and conditions only - no hunter names. Missing / unverified weather is FLAGGED and left out
+# of the numbers instead of being guessed. The form's untouched default 50/35 is treated as unverified.
+import re as _re
+
+_DEFAULT_TEMPS = (50, 35)
+
+
+def parse_wind(text) -> tuple:
+    """'26 mph WSW' -> (26.0, 'WSW'); '10 SW' -> (10.0, 'SW'); blank -> (None, None)."""
+    if text is None or (isinstance(text, float) and pd.isna(text)):
+        return None, None
+    t = str(text).strip()
+    if not t or t in ("-", "—"):
+        return None, None
+    m = _re.search(r"(\d+(?:\.\d+)?)", t)
+    d = _re.search(r"\b([NSEW]{1,3})\b", t.upper())
+    return (float(m.group(1)) if m else None), (d.group(1) if d else None)
+
+
+def parse_river_ft(text):
+    """'7.4 ft' / 'Normal 7.2 ft - falling' -> 7.4 / 7.2; blank -> None."""
+    if text is None or (isinstance(text, float) and pd.isna(text)):
+        return None
+    m = _re.search(r"(-?\d+(?:\.\d+)?)\s*(?:ft|feet|')?", str(text))
+    return float(m.group(1)) if m else None
+
+
+def _num(v):
+    try:
+        f = float(v)
+        return None if pd.isna(f) else f
+    except (TypeError, ValueError):
+        return None
+
+
+def weather_per_hunt(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per hunt: ducks + parsed weather + what is missing. Hunt ids only, no names."""
+    cols = ["id", "date", "location", "ducks", "wind_text", "wind_mph", "wind_dir", "high", "low",
+            "river_ft", "rain", "temps_ok", "wind_ok", "river_ok", "missing"]
+    if df is None or len(df) == 0:
+        return pd.DataFrame(columns=cols)
+    d = _clean_dates(df)
+    rows = []
+    sp_cols = [c for c in SPECIES_COLS.values() if c in d.columns]
+    for _, r in d.iterrows():
+        mph, wdir = parse_wind(r.get("wind"))
+        hi, lo = _num(r.get("temp_high")), _num(r.get("temp_low"))
+        temps_ok = hi is not None and lo is not None and (int(hi), int(lo)) != _DEFAULT_TEMPS
+        river = parse_river_ft(r.get("river_level"))
+        wind_ok = mph is not None
+        miss = [n for n, ok in (("wind", wind_ok), ("high/low (default 50/35)", temps_ok), ("river", river is not None)) if not ok]
+        rows.append({
+            "id": r.get("id"), "date": r["date"], "location": str(r.get("location") or "").strip(),
+            "ducks": int(sum(int(r.get(c) or 0) for c in sp_cols)),
+            "wind_text": str(r.get("wind") or "").strip(), "wind_mph": mph, "wind_dir": wdir,
+            "high": hi if temps_ok else None, "low": lo if temps_ok else None,
+            "river_ft": river, "rain": _num(r.get("rainfall")),
+            "temps_ok": temps_ok, "wind_ok": wind_ok, "river_ok": river is not None,
+            "missing": ", ".join(miss),
+        })
+    return pd.DataFrame(rows, columns=cols).sort_values(["date", "id"]).reset_index(drop=True)
+
+
+def _mean(s, digits=1):
+    s = pd.to_numeric(s, errors="coerce").dropna()
+    return round(float(s.mean()), digits) if len(s) else None
+
+
+def weather_daily(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per hunting day: day ducks (all hunts) + that day's weather (average of the hunts that have it)."""
+    cols = ["date", "locations", "hunts", "ducks", "high", "low", "wind_mph", "wind_dir", "river_ft", "rain", "missing"]
+    h = weather_per_hunt(df)
+    if h.empty:
+        return pd.DataFrame(columns=cols)
+    out = []
+    for date_, g in h.groupby("date"):
+        dirs = [x for x in g["wind_dir"] if isinstance(x, str) and x]
+        miss = []
+        if not g["temps_ok"].any():
+            miss.append("high/low")
+        if not g["wind_ok"].any():
+            miss.append("wind")
+        if not g["river_ok"].any():
+            miss.append("river")
+        out.append({
+            "date": date_, "locations": ", ".join(dict.fromkeys(x for x in g["location"] if x)),
+            "hunts": len(g), "ducks": int(g["ducks"].sum()),
+            "high": _mean(g["high"]), "low": _mean(g["low"]), "wind_mph": _mean(g["wind_mph"]),
+            "wind_dir": max(set(dirs), key=dirs.count) if dirs else None,
+            "river_ft": _mean(g["river_ft"]), "rain": _mean(g["rain"], 2), "missing": ", ".join(miss),
+        })
+    return pd.DataFrame(out, columns=cols).sort_values("date").reset_index(drop=True)

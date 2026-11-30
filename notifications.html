@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>DD Hunt Tracker - Notifications</title>
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=20261116icon">
+  <link rel="icon" type="image/png" href="/favicon.png?v=20261116icon">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="apple-mobile-web-app-title" content="DD Hunt Tracker">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#1B3A2A">
+  <style>
+    :root { --cream:#F7F4EA; --green:#1B3A2A; --brown:#84603A; --slate:#4a5c52; --border:#c5c0b0; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--cream); color:#222; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+           padding:env(safe-area-inset-top) 16px 40px 16px; }
+    .wrap { max-width:460px; margin:0 auto; padding-top:18px; }
+    h1 { color:var(--green); font-size:1.4rem; margin:6px 0 4px; }
+    p { line-height:1.4; margin:8px 0; }
+    .card { background:#fff; border:1px solid var(--border); border-left:4px solid var(--green); border-radius:12px; padding:12px 14px; margin:12px 0; }
+    .muted { color:var(--slate); font-size:.9rem; }
+    .warn { border-left-color:#8B2E2E; background:#fbf1f1; }
+    button { width:100%; padding:14px; font-size:1.05rem; font-weight:600; border-radius:12px; border:0; margin:6px 0; background:var(--green); color:#fff; }
+    button.secondary { background:#fff; color:var(--green); border:2px solid var(--green); }
+    button[disabled] { opacity:.45; }
+    a.back { display:inline-block; margin-top:10px; color:var(--green); font-weight:600; }
+    #msg { min-height:1.4em; font-weight:600; color:var(--green); }
+    .err { color:#8B2E2E !important; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🔔 Notifications</h1>
+  <p class="muted">Signed in as <b id="who">...</b></p>
+
+  <div id="notStandalone" class="card warn" style="display:none">
+    <b>Open this from the Home Screen icon.</b>
+    <p>iPhone only allows notifications for the app you added to your Home Screen. You are in Safari right now.
+       Close Safari, tap the <b>DD Hunt Tracker</b> icon on your Home Screen, then tap <b>🔔 Notifications</b> on the Dashboard.
+       (Need the icon? Use the "Save DD Hunt Tracker on your iPhone" sheet.)</p>
+  </div>
+  <div id="unsupported" class="card warn" style="display:none">
+    <b>Notifications are not available here.</b>
+    <p>This needs iOS 16.4 or newer, opened from the Home Screen icon.</p>
+  </div>
+  <div id="notConfigured" class="card warn" style="display:none">
+    <b>Notifications are not set up on the server yet.</b>
+  </div>
+
+  <div class="card">
+    <div><b>This device:</b> <span id="state">checking...</span></div>
+    <div class="muted" id="audience" style="margin-top:6px"></div>
+  </div>
+
+  <button id="btnOn" disabled>Turn on notifications</button>
+  <button id="btnTest" class="secondary" disabled>Send me a test notification</button>
+  <button id="btnOff" class="secondary" disabled>Turn off on this device</button>
+  <p id="msg"></p>
+  <p class="muted">You will see a short message when a hunt is logged. The app icon shows a red number until you open the app.</p>
+  <a class="back" href="/?today=1">&larr; Back to DD Hunt Tracker</a>
+</div>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var cfg = null, reg = null, sub = null;
+
+  function say(text, isErr) { var m = $("msg"); m.textContent = text || ""; m.className = isErr ? "err" : ""; }
+  function standalone() {
+    return window.navigator.standalone === true || (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+  }
+  function b64ToBytes(b64) {
+    var pad = "=".repeat((4 - b64.length % 4) % 4);
+    var raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  async function api(path, body) {
+    var opt = body === undefined ? { credentials: "same-origin" } :
+      { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    var r = await fetch(path, opt);
+    var j = {};
+    try { j = await r.json(); } catch (e) {}
+    if (!r.ok) throw new Error(j.error || ("Request failed (" + r.status + ")"));
+    return j;
+  }
+  function render() {
+    var supported = ("serviceWorker" in navigator) && ("PushManager" in window) && ("Notification" in window);
+    var isApp = standalone();
+    $("notStandalone").style.display = (!isApp) ? "block" : "none";
+    $("unsupported").style.display = (isApp && !supported) ? "block" : "none";
+    $("notConfigured").style.display = (cfg && !cfg.configured) ? "block" : "none";
+    var can = isApp && supported && cfg && cfg.configured;
+    $("btnOn").disabled = !(can && !sub);
+    $("btnTest").disabled = !(can && sub);
+    $("btnOff").disabled = !(can && sub);
+    var st = !isApp ? "open from the Home Screen icon" : !supported ? "not supported" :
+      (sub ? "✅ notifications are ON" : (Notification.permission === "denied" ? "blocked in iPhone Settings" : "off"));
+    $("state").textContent = st;
+    if (cfg) {
+      $("audience").textContent = cfg.audience === "club"
+        ? "New-hunt notifications go to every member who turns them on (not the person who logged it). Sunset reminders are for Jeff only."
+        : "Testing mode: new-hunt notifications currently go to Jeff only. Sunset reminders are for Jeff only.";
+    }
+  }
+  async function refresh() {
+    try {
+      cfg = await api("/push/config");
+      $("who").textContent = cfg.username;
+      if ("serviceWorker" in navigator) {
+        reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+        await navigator.serviceWorker.ready;
+        if ("PushManager" in window) sub = await reg.pushManager.getSubscription();
+        if (sub && cfg.configured) { try { await api("/push/subscribe", { subscription: sub.toJSON() }); } catch (e) {} }
+      }
+    } catch (e) { say(String(e.message || e), true); }
+    render();
+  }
+  $("btnOn").addEventListener("click", async function () {
+    say("");
+    try {
+      var perm = await Notification.requestPermission();      // must come straight from the tap
+      if (perm !== "granted") { say("Notifications were not allowed. Turn them on in Settings > Notifications > DD Hunt Tracker.", true); render(); return; }
+      reg = reg || await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+      await navigator.serviceWorker.ready;
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(cfg.publicKey) });
+      await api("/push/subscribe", { subscription: sub.toJSON() });
+      say("Notifications are on. Tap the test button to try one.");
+    } catch (e) { say(String(e.message || e), true); }
+    render();
+  });
+  $("btnTest").addEventListener("click", async function () {
+    say("Sending...");
+    try {
+      var r = await api("/push/test", { endpoint: sub && sub.endpoint });
+      say(r.sent > 0 ? "Test sent - it should arrive in a few seconds." : "Nothing was sent. Try turning notifications off and on again.", r.sent <= 0);
+    } catch (e) { say(String(e.message || e), true); }
+  });
+  $("btnOff").addEventListener("click", async function () {
+    say("");
+    try {
+      if (sub) { var ep = sub.endpoint; await sub.unsubscribe(); await api("/push/unsubscribe", { endpoint: ep }); sub = null; }
+      say("Notifications are off on this device.");
+      try { if (navigator.clearAppBadge) navigator.clearAppBadge(); } catch (e) {}
+    } catch (e) { say(String(e.message || e), true); }
+    render();
+  });
+  try { if (navigator.clearAppBadge) navigator.clearAppBadge(); } catch (e) {}
+  refresh();
+})();
+</script>
+</body>
+</html>
