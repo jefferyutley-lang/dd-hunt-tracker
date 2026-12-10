@@ -956,6 +956,41 @@ DOG_CSS = """
 """
 
 
+FLYING_DUCKS_HTML = """
+<style>
+.duck-row {
+    height: 95px;
+    position: relative;
+    overflow: hidden;
+    margin: 8px 0 4px 0;
+}
+.duck {
+    position: absolute;
+    font-size: 44px;
+    animation: fly-across 2.6s linear forwards;
+    opacity: 0.92;
+    filter: drop-shadow(1px 2px 2px rgba(0,0,0,0.15));
+}
+@keyframes fly-across {
+    0%   { left: -70px; transform: translateY(12px) rotate(-7deg); }
+    100% { left: 108%; transform: translateY(-18px) rotate(5deg); }
+}
+</style>
+<div class="duck-row">
+    <div class="duck" style="animation-delay: 0s; top: 5px;">🦆</div>
+    <div class="duck" style="animation-delay: 0.5s; top: 35px; font-size: 36px;">🦆</div>
+    <div class="duck" style="animation-delay: 1.05s; top: 15px; font-size: 40px;">🦆</div>
+</div>
+"""
+
+
+def render_save_messages(msgs) -> None:
+    for kind, text in msgs or []:
+        getattr(st, kind)(text)
+    if msgs:
+        st.markdown(FLYING_DUCKS_HTML, unsafe_allow_html=True)
+
+
 def render_dog_retrieves_input(defaults: dict | None = None, key_prefix: str = "dogs") -> dict:
     """Dogs card: tap the dogs that were on the hunt, then a retrieves stepper for each selected dog.
     Returns {dog: retrieves} for selected dogs only (0 = on the hunt, no retrieves). No dogs selected -> {}.
@@ -2205,7 +2240,10 @@ def main():
             st.session_state.rainfall_autofill_date = hunt_date
 
         # ==================== DOGS (outside the form so a tapped dog shows its stepper right away) ====================
-        dog_counts = render_dog_retrieves_input(key_prefix="dogs_new")
+        # A fresh key version after each successful save makes the Dogs card start empty again
+        # (so a second hunt that day doesn't re-save the previous hunt's dogs). Edit hunt is untouched.
+        _dogs_gen = int(st.session_state.get("dogs_new_gen", 0))
+        dog_counts = render_dog_retrieves_input(key_prefix=f"dogs_new_{_dogs_gen}")
 
         # ==================== SUBMIT FORM ====================
         with st.form("submit_form", clear_on_submit=False):
@@ -2236,6 +2274,8 @@ def main():
             notes = st.text_area("Notes / Comments", height=100, placeholder="Memorable moments, conditions...")
 
             submitted = st.form_submit_button("✅ SUBMIT HUNT REPORT", use_container_width=True, type="primary")
+
+        render_save_messages(st.session_state.pop("_hunt_saved_msgs", None))
 
         if submitted:
             hunters_list = [h.strip() for h in hunters_text.split("\n") if h.strip()]
@@ -2275,50 +2315,24 @@ def main():
                 new_id = add_hunt(data, hunters_list)
                 notify_new_hunt_async(new_id, st.session_state.username)
                 hunt_total = sum(species_counts.values())
-                st.success(f"🎉 Hunt #{new_id} saved! Hunt total: {hunt_total} ducks")
+                _save_msgs = [("success", f"🎉 Hunt #{new_id} saved! Hunt total: {hunt_total} ducks")]
                 if dog_counts and not data.get("_dog_retrieves_skipped"):
-                    st.info("🐕 Dog retrieves saved: " + dogs_mod.format_dogs(dog_counts))
+                    _save_msgs.append(("info", "🐕 Dog retrieves saved: " + dogs_mod.format_dogs(dog_counts)))
                 if data.get("_dog_retrieves_skipped"):
-                    st.warning("The hunt saved, but dog retrieves couldn't be stored yet (the database update for dogs hasn't been applied).")
+                    _save_msgs.append(("warning", "The hunt saved, but dog retrieves couldn't be stored yet (the database update for dogs hasn't been applied)."))
                 if weather_filled:
-                    st.info("Filled from the farm for " + data["date"] + ": " + ", ".join(weather_filled) + ".")
+                    _save_msgs.append(("info", "Filled from the farm for " + data["date"] + ": " + ", ".join(weather_filled) + "."))
                 if weather_missing:
-                    st.caption("Couldn't load " + ", ".join(weather_missing) + " for this date, so it was saved as entered. You can add it later from View Hunt History.")
+                    _save_msgs.append(("caption", "Couldn't load " + ", ".join(weather_missing) + " for this date, so it was saved as entered. You can add it later from View Hunt History."))
                 try:
                     day_df = get_all_hunts_df()
                     day_df = day_df[day_df["date"].dt.strftime("%Y-%m-%d") == data["date"]]
                     if len(day_df) > 1:
-                        st.info(f"Day total: {int(day_df['daily_total'].sum())} from {len(day_df)} hunts on {data['date']}")
+                        _save_msgs.append(("info", f"Day total: {int(day_df['daily_total'].sum())} from {len(day_df)} hunts on {data['date']}"))
                 except Exception:
                     pass
-
-                # Flying ducks animation (replaces default balloons)
-                st.markdown("""
-<style>
-.duck-row {
-    height: 95px;
-    position: relative;
-    overflow: hidden;
-    margin: 8px 0 4px 0;
-}
-.duck {
-    position: absolute;
-    font-size: 44px;
-    animation: fly-across 2.6s linear forwards;
-    opacity: 0.92;
-    filter: drop-shadow(1px 2px 2px rgba(0,0,0,0.15));
-}
-@keyframes fly-across {
-    0%   { left: -70px; transform: translateY(12px) rotate(-7deg); }
-    100% { left: 108%; transform: translateY(-18px) rotate(5deg); }
-}
-</style>
-<div class="duck-row">
-    <div class="duck" style="animation-delay: 0s; top: 5px;">🦆</div>
-    <div class="duck" style="animation-delay: 0.5s; top: 35px; font-size: 36px;">🦆</div>
-    <div class="duck" style="animation-delay: 1.05s; top: 15px; font-size: 40px;">🦆</div>
-</div>
-""", unsafe_allow_html=True)
+                if not dog_counts:
+                    render_save_messages(_save_msgs)
 
                 # Keep this hunt date's weather in the form so a second hunt starts with the day's wind / temps / river
                 # (instead of blank wind + 50/35). A new hunt date resets it (see weather_form_date above).
@@ -2329,6 +2343,15 @@ def main():
                 st.session_state.auto_rainfall = float(data.get("rainfall", 0.0) or 0.0)
                 if "High/Low" in weather_filled:
                     st.session_state.weather_tapped_date = _hd   # temps now came from the farm (even if 50/35): not the untouched default
+                # Dogs card: start empty on the next run (new widget keys), so a second hunt that day doesn't
+                # re-save the previous hunt's dogs. The confirmations are kept in session state and shown
+                # below the form after the rerun.
+                if dog_counts:
+                    st.session_state["dogs_new_gen"] = _dogs_gen + 1
+                    for _k in [k for k in list(st.session_state.keys()) if str(k).startswith(f"dogs_new_{_dogs_gen}_")]:
+                        st.session_state.pop(_k, None)
+                    st.session_state["_hunt_saved_msgs"] = _save_msgs
+                    st.rerun()
             except Exception as e:
                 st.error(f"Save failed: {e}")
 
