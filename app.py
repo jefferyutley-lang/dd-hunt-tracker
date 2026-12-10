@@ -24,6 +24,7 @@ import streamlit.components.v1 as components
 import hunt_rollup as rollup
 import weather_fill
 import dog_retrieves as dogs_mod
+import hunt_numbers
 from dog_retrieves import CLUB_DOGS
 
 from club_auth import (
@@ -484,6 +485,7 @@ def get_all_hunts_df(season_filter: str | None = None) -> pd.DataFrame:
             df["season"] = df["date"].apply(
                 lambda x: get_season_from_date(datetime.strptime(str(x)[:10], "%Y-%m-%d").date())
             )
+        df = hunt_numbers.add_hunt_numbers(df)   # display Hunt # over ALL hunts, before any season filter
         if season_filter and season_filter != "All":
             df = df[df["season"] == season_filter]
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
@@ -515,6 +517,7 @@ def get_all_hunts_df(season_filter: str | None = None) -> pd.DataFrame:
             lambda x: get_season_from_date(datetime.strptime(x, "%Y-%m-%d").date())
         )
 
+    df = hunt_numbers.add_hunt_numbers(df)   # display Hunt # over ALL hunts, before any season filter
     if season_filter and season_filter != "All":
         df = df[df["season"] == season_filter]
 
@@ -1939,6 +1942,8 @@ def render_harvest_vs_weather(df: pd.DataFrame) -> None:
     Hunts with missing / unverified weather are flagged and left out of the charts, never guessed."""
     st.subheader("🌤️ Harvest vs. Weather")
     h = rollup.weather_per_hunt(df)
+    if "hunt_no" in df.columns and not h.empty:
+        h["hunt_no"] = h["id"].map(dict(zip(df["id"], df["hunt_no"])))
     wd = rollup.weather_daily(df)
     if h.empty:
         st.info("No hunts to compare yet.")
@@ -1950,8 +1955,9 @@ def render_harvest_vs_weather(df: pd.DataFrame) -> None:
         with st.expander(f"⚠️ {len(flagged)} of {len(h)} hunts have missing or unverified weather (left out of those charts)"):
             fl = flagged.copy()
             fl["Date"] = fl["date"].dt.strftime("%b ") + fl["date"].dt.day.astype(str)
-            st.dataframe(fl[["id", "Date", "location", "ducks", "missing"]].rename(
-                columns={"id": "Hunt #", "location": "Location", "ducks": "Ducks", "missing": "Missing"}),
+            _idc = "hunt_no" if "hunt_no" in fl.columns else "id"
+            st.dataframe(fl[[_idc, "Date", "location", "ducks", "missing"]].rename(
+                columns={_idc: "Hunt #", "location": "Location", "ducks": "Ducks", "missing": "Missing"}),
                 hide_index=True, use_container_width=True)
             st.caption("Open View Hunt History to add or correct weather on a hunt.")
     show = wd.copy()
@@ -1987,8 +1993,9 @@ def render_harvest_vs_weather(df: pd.DataFrame) -> None:
         ph = h.copy()
         ph["Date"] = ph["date"].dt.strftime("%b ") + ph["date"].dt.day.astype(str)
         ph["High/Low"] = ph.apply(lambda r: f"{int(r['high'])}/{int(r['low'])}" if r["temps_ok"] else "—", axis=1)
-        st.dataframe(ph[["id", "Date", "location", "ducks", "wind_text", "High/Low", "river_ft", "rain", "missing"]].rename(
-            columns={"id": "Hunt #", "location": "Location", "ducks": "Ducks", "wind_text": "Wind", "river_ft": "River ft",
+        _idc = "hunt_no" if "hunt_no" in ph.columns else "id"
+        st.dataframe(ph[[_idc, "Date", "location", "ducks", "wind_text", "High/Low", "river_ft", "rain", "missing"]].rename(
+            columns={_idc: "Hunt #", "location": "Location", "ducks": "Ducks", "wind_text": "Wind", "river_ft": "River ft",
                      "rain": "Rain in", "missing": "Missing"}), hide_index=True, use_container_width=True)
 
 
@@ -2315,7 +2322,11 @@ def main():
                 new_id = add_hunt(data, hunters_list)
                 notify_new_hunt_async(new_id, st.session_state.username)
                 hunt_total = sum(species_counts.values())
-                _save_msgs = [("success", f"🎉 Hunt #{new_id} saved! Hunt total: {hunt_total} ducks")]
+                try:
+                    _saved_no = hunt_numbers.hunt_no(get_all_hunts_df(), new_id, default=new_id)
+                except Exception:
+                    _saved_no = new_id
+                _save_msgs = [("success", f"🎉 Hunt #{_saved_no} saved! Hunt total: {hunt_total} ducks")]
                 if dog_counts and not data.get("_dog_retrieves_skipped"):
                     _save_msgs.append(("info", "🐕 Dog retrieves saved: " + dogs_mod.format_dogs(dog_counts)))
                 if data.get("_dog_retrieves_skipped"):
@@ -2879,16 +2890,23 @@ def main():
             if loc_q:
                 df = df[df["location"].str.contains(loc_q, case=False, na=False)]
 
-        display_cols = ["id", "date", "season", "location", "daily_total", "hunters", "wind", "river_level"]
+        _no = "hunt_no" if "hunt_no" in df.columns else "id"
+        display_cols = [_no, "date", "season", "location", "daily_total", "hunters", "wind", "river_level"]
         disp = df[display_cols].copy()
-        disp.columns = ["ID", "Date", "Season", "Location", "Ducks", "Hunters", "Wind", "River"]
+        disp.columns = ["Hunt #", "Date", "Season", "Location", "Ducks", "Hunters", "Wind", "River"]
+        disp["Date"] = pd.to_datetime(disp["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
         if dogs_mod.COLUMN in df.columns:
             disp["Dogs"] = df[dogs_mod.COLUMN].apply(dogs_mod.format_dogs)
         st.dataframe(disp, use_container_width=True, hide_index=True)
+        st.caption("Hunt # counts hunts in date order across all seasons, starting at 1 with the earliest hunt.")
 
         csv_df = df.copy()
         if dogs_mod.COLUMN in csv_df.columns:
             csv_df[dogs_mod.COLUMN] = csv_df[dogs_mod.COLUMN].apply(lambda d: json.dumps(d) if d else "")
+        if "hunt_no" in csv_df.columns and "id" in csv_df.columns:
+            # users see the chronological Hunt #; the internal database id is left out of the download
+            csv_df = csv_df.drop(columns=["id"]).rename(columns={"hunt_no": "Hunt #"})
+            csv_df = csv_df[["Hunt #"] + [c for c in csv_df.columns if c != "Hunt #"]]
         csv = csv_df.to_csv(index=False)
         st.download_button("⬇️ Download CSV", csv, f"hunt_log_{datetime.now().strftime('%Y%m%d')}.csv", "text/csv")
 
@@ -2897,14 +2915,15 @@ def main():
 
         if not df.empty:
             sel_id = st.selectbox("Select Hunt", df["id"].tolist(),
-                                  format_func=lambda x: f"#{x} • {df[df.id==x].date.values[0]} • {df[df.id==x].location.values[0] or 'No loc'} ({int(df[df.id==x].daily_total.values[0])} ducks)")
+                                  format_func=lambda x: f"Hunt #{hunt_numbers.hunt_no(df, x, default=x)} • {pd.to_datetime(df[df.id==x].date.values[0]).strftime('%Y-%m-%d')} • {df[df.id==x].location.values[0] or 'No loc'} ({int(df[df.id==x].daily_total.values[0])} ducks)")
+            sel_no = hunt_numbers.hunt_no(df, sel_id, default=sel_id)
 
             if sel_id:
                 details = get_hunt_details(sel_id)
                 tab1, tab2, tab3 = st.tabs(["📋 Details", "✏️ Edit", "🗑️ Delete"])
 
                 with tab1:
-                    st.markdown(f"**Hunt #{sel_id}** — {details.get('date')} ({details.get('season', 'N/A')})")
+                    st.markdown(f"**Hunt #{sel_no}** — {details.get('date')} ({details.get('season', 'N/A')})")
                     st.write(f"**Location:** {details.get('location') or '—'}")
                     st.write(f"**Weather:** {details.get('wind') or '—'} | High {details.get('temp_high')}° / Low {details.get('temp_low')}° | River: {details.get('river_level') or '—'}")
                     st.write(f"**Hunters:** {', '.join(details.get('hunters', [])) or '—'}")
@@ -2962,7 +2981,7 @@ def main():
                         st.warning("Viewers cannot delete.")
                     else:
                         st.error("Permanent delete!")
-                        if st.checkbox(f"Confirm delete Hunt #{sel_id}"):
+                        if st.checkbox(f"Confirm delete Hunt #{sel_no}"):
                             if st.button("🗑️ DELETE HUNT", type="secondary"):
                                 delete_hunt(sel_id)
                                 st.success("Deleted.")

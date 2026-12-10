@@ -671,6 +671,17 @@ def sec_breakdowns(pdf: DDReport, df: pd.DataFrame):
              "two blinds counts once at each blind but only once in the season total.")
 
 
+def _hunt_label(r):
+    """Display Hunt # (chronological, from hunt_numbers) when present, else the database id."""
+    v = r.get("hunt_no")
+    try:
+        if v is not None and not pd.isna(v):
+            return int(v)
+    except (TypeError, ValueError):
+        pass
+    return r.get("id")
+
+
 def sec_hunt_log(pdf: DDReport, df: pd.DataFrame, new_page=True):
     pdf.section("Hunt Log", "One row per hunt (a day with several hunts shows several rows), with conditions and species counts. "
                 "Species with no birds are left off.", new_page=new_page, orientation="L")
@@ -693,7 +704,7 @@ def sec_hunt_log(pdf: DDReport, df: pd.DataFrame, new_page=True):
         pdf.set_font("Helvetica", "B", 9)
         pdf.set_text_color(*_rgb(GREEN))
         pdf.ensure(16)
-        pdf.cell(0, 5, clean(f"Hunt #{r.get('id')}  -  {pd.to_datetime(r['date']).strftime('%A, %b %d, %Y')}  -  "
+        pdf.cell(0, 5, clean(f"Hunt #{_hunt_label(r)}  -  {pd.to_datetime(r['date']).strftime('%A, %b %d, %Y')}  -  "
                              f"{r.get('location')}  -  {int(r['daily_total'])} birds  ({r.get('season')})"),
                  new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         sp = ", ".join(f"{s} {int(r[SPECIES_COLS[s]])}" for s in SPECIES if r[SPECIES_COLS[s]])
