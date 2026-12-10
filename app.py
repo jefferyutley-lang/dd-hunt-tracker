@@ -23,6 +23,8 @@ import streamlit.components.v1 as components
 
 import hunt_rollup as rollup
 import weather_fill
+import dog_retrieves as dogs_mod
+from dog_retrieves import CLUB_DOGS
 
 from club_auth import (
     AUTH_COOKIE,
@@ -285,6 +287,7 @@ def _sb_row_to_app(row: dict, hunters_as_list: bool = False) -> dict:
         "season": row.get("season"),
         "created_at": row.get("created_at"),
         "created_by": row.get("created_by"),
+        "dog_retrieves": dogs_mod.parse_dog_retrieves(row.get(dogs_mod.COLUMN)),
     }
     for sp in SPECIES:
         sb_col = SPECIES_SB_COLS[sp]
@@ -318,6 +321,8 @@ def _app_data_to_sb(data: dict, hunters: list[str] | None = None) -> dict:
         payload[SPECIES_SB_COLS[sp]] = int(data.get(SPECIES_COLS[sp], 0) or 0)
     if hunters is not None:
         payload["hunters"] = _hunters_to_sb(hunters)
+    if dogs_mod.COLUMN in data:
+        payload[dogs_mod.COLUMN] = dogs_mod.to_db(data.get(dogs_mod.COLUMN))
     return payload
 
 
@@ -395,6 +400,12 @@ def init_db():
     # Add rainfall column if missing (migration)
     try:
         c.execute("ALTER TABLE hunts ADD COLUMN rainfall REAL DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+
+    # Dog retrieves (JSON text) if missing (migration)
+    try:
+        c.execute("ALTER TABLE hunts ADD COLUMN dog_retrieves TEXT")
     except sqlite3.OperationalError:
         pass
 
@@ -496,6 +507,8 @@ def get_all_hunts_df(season_filter: str | None = None) -> pd.DataFrame:
 
     count_cols = [col for col in df.columns if col.endswith("_count")]
     df["daily_total"] = df[count_cols].sum(axis=1).astype(int)
+    if dogs_mod.COLUMN in df.columns:
+        df[dogs_mod.COLUMN] = df[dogs_mod.COLUMN].apply(dogs_mod.parse_dog_retrieves)
 
     if "season" not in df.columns or df["season"].isna().all():
         df["season"] = df["date"].apply(
@@ -518,7 +531,18 @@ def add_hunt(data: dict, hunters: list[str]) -> int:
     if use_supabase():
         client = get_supabase_client()
         payload = _app_data_to_sb(data, hunters)
-        resp = client.table("hunts").insert(payload).execute()
+        if payload.get(dogs_mod.COLUMN) is None:
+            payload.pop(dogs_mod.COLUMN, None)  # no dogs: never send the column (works before the migration)
+        try:
+            resp = client.table("hunts").insert(payload).execute()
+        except Exception as ex:
+            # The dog_retrieves column may not exist yet: save the hunt without it rather than losing the report.
+            if dogs_mod.COLUMN in payload and dogs_mod.is_missing_column_error(ex):
+                payload.pop(dogs_mod.COLUMN, None)
+                data["_dog_retrieves_skipped"] = True
+                resp = client.table("hunts").insert(payload).execute()
+            else:
+                raise
         if not resp.data:
             raise RuntimeError("Supabase insert returned no row")
         return int(resp.data[0]["id"])
@@ -527,7 +551,7 @@ def add_hunt(data: dict, hunters: list[str]) -> int:
     c = conn.cursor()
 
     count_cols = list(SPECIES_COLS.values())
-    all_cols = ["date", "location", "wind", "temp_high", "temp_low", "river_level", "rainfall", "notes", "season"] + count_cols
+    all_cols = ["date", "location", "wind", "temp_high", "temp_low", "river_level", "rainfall", "notes", "season", "dog_retrieves"] + count_cols
     placeholders = ", ".join(["?"] * len(all_cols))
     col_names = ", ".join(all_cols)
 
@@ -535,7 +559,8 @@ def add_hunt(data: dict, hunters: list[str]) -> int:
         data.get("date"), data.get("location"), data.get("wind"),
         data.get("temp_high"), data.get("temp_low"), data.get("river_level"),
         data.get("rainfall", 0.0),
-        data.get("notes"), data.get("season")
+        data.get("notes"), data.get("season"),
+        json.dumps(dogs_mod.to_db(data.get("dog_retrieves"))) if dogs_mod.to_db(data.get("dog_retrieves")) else None,
     ]
     for sp in SPECIES:
         values.append(int(data.get(SPECIES_COLS[sp], 0)))
@@ -607,7 +632,15 @@ def update_hunt(hunt_id: int, data: dict, hunters: list[str]):
     if use_supabase():
         client = get_supabase_client()
         payload = _app_data_to_sb(data, hunters)
-        client.table("hunts").update(payload).eq("id", hunt_id).execute()
+        try:
+            client.table("hunts").update(payload).eq("id", hunt_id).execute()
+        except Exception as ex:
+            if dogs_mod.COLUMN in payload and dogs_mod.is_missing_column_error(ex):
+                payload.pop(dogs_mod.COLUMN, None)
+                data["_dog_retrieves_skipped"] = True
+                client.table("hunts").update(payload).eq("id", hunt_id).execute()
+            else:
+                raise
         return
 
     conn = get_db_connection()
@@ -615,14 +648,17 @@ def update_hunt(hunt_id: int, data: dict, hunters: list[str]):
 
     count_cols = list(SPECIES_COLS.values())
     set_cols = ["date", "location", "wind", "temp_high", "temp_low", "river_level", "rainfall", "notes", "season"] + count_cols
-    set_clause = ", ".join([f"{col} = ?" for col in set_cols])
-
     values = [
         data.get("date"), data.get("location"), data.get("wind"),
         data.get("temp_high"), data.get("temp_low"), data.get("river_level"),
         data.get("rainfall", 0.0),
         data.get("notes"), data.get("season")
     ]
+    if dogs_mod.COLUMN in data:
+        set_cols.insert(9, "dog_retrieves")
+        _dogs = dogs_mod.to_db(data.get("dog_retrieves"))
+        values.append(json.dumps(_dogs) if _dogs else None)
+    set_clause = ", ".join([f"{col} = ?" for col in set_cols])
     for sp in SPECIES:
         values.append(int(data.get(SPECIES_COLS[sp], 0)))
     values.append(hunt_id)
@@ -886,6 +922,68 @@ def get_rainfall_open_meteo(target_date: date, lat: float = 36.68218, lon: float
         return round(float(vals[0]), 2)
     except Exception:
         return None
+
+
+DOG_CSS = """
+<style>
+[class*="st-key-"][class*="_dogbox"] {
+    background: #F7F4EA; border: 1px solid #c5c0b0; border-radius: 14px;
+    padding: 12px 14px 8px 14px; margin: 2px 0 14px 0; color: #1B3A2A;
+}
+[class*="st-key-"][class*="_dogbox"] h3, [class*="st-key-"][class*="_dogbox"] p,
+[class*="st-key-"][class*="_dogbox"] label, [class*="st-key-"][class*="_dogbox"] label p,
+[class*="st-key-"][class*="_dogbox"] [data-testid="stCaptionContainer"] { color: #1B3A2A !important; }
+[class*="st-key-"][class*="_dogbox"] h3 { padding-top: 0; margin-top: 0; }
+[class*="st-key-"][class*="_dogbox"] [data-testid="stHeaderActionElements"] { display: none; }
+[class*="st-key-"][class*="_dogbox"] button[data-variant="pills"],
+[class*="st-key-"][class*="_dogbox"] button[data-testid="stBaseButton-pills"] {
+    background: #FFFFFF !important; border: 1px solid #1B3A2A !important; color: #1B3A2A !important;
+    min-height: 2.6rem; padding: 0 1rem;
+}
+[class*="st-key-"][class*="_dogbox"] button[data-variant="pills"][aria-pressed="true"],
+[class*="st-key-"][class*="_dogbox"] button[data-testid="stBaseButton-pillsActive"] {
+    background: #1B3A2A !important; border: 1px solid #1B3A2A !important; color: #F7F4EA !important;
+}
+[class*="st-key-"][class*="_dogbox"] button[data-variant="pills"][aria-pressed="true"] p,
+[class*="st-key-"][class*="_dogbox"] button[data-testid="stBaseButton-pillsActive"] p { color: #F7F4EA !important; }
+[class*="st-key-"][class*="_dogbox"] [data-baseweb="input"],
+[class*="st-key-"][class*="_dogbox"] [data-baseweb="base-input"] { border-color: #1B3A2A !important; }
+[class*="st-key-"][class*="_dogbox"] [data-baseweb="input"]:focus-within { box-shadow: 0 0 0 1px #1B3A2A; }
+/* keep two dogs side by side on a phone instead of stacking */
+[class*="st-key-"][class*="_dogbox"] [data-testid="stHorizontalBlock"] { flex-direction: row !important; flex-wrap: wrap !important; gap: 0.75rem; }
+[class*="st-key-"][class*="_dogbox"] [data-testid="stColumn"] { min-width: calc(50% - 0.5rem) !important; flex: 1 1 calc(50% - 0.5rem) !important; }
+</style>
+"""
+
+
+def render_dog_retrieves_input(defaults: dict | None = None, key_prefix: str = "dogs") -> dict:
+    """Dogs card: tap the dogs that were on the hunt, then a retrieves stepper for each selected dog.
+    Returns {dog: retrieves} for selected dogs only (0 = on the hunt, no retrieves). No dogs selected -> {}.
+    Lives outside the st.form so the steppers can appear as soon as a dog is tapped."""
+    defaults = dogs_mod.parse_dog_retrieves(defaults)
+    options = list(CLUB_DOGS) + [d for d in defaults if d not in CLUB_DOGS]
+    st.markdown(DOG_CSS, unsafe_allow_html=True)
+    with st.container(key=f"{key_prefix}_dogbox"):
+        st.markdown("### 🐕 Dogs")
+        st.caption("Tap each dog that hunted, then enter its retrieves. No dog on this hunt? Leave them all off.")
+        picked = st.pills(
+            "Dogs on this hunt", options, selection_mode="multi",
+            default=[d for d in options if d in defaults], key=f"{key_prefix}_pills",
+            label_visibility="collapsed",
+        ) or []
+        picked = [d for d in options if d in picked]
+        counts: dict = {}
+        if picked:
+            cols = st.columns(2)
+            for i, dog in enumerate(picked):
+                with cols[i % 2]:
+                    counts[dog] = int(st.number_input(
+                        f"{dog} retrieves", min_value=0, max_value=dogs_mod.MAX_RETRIEVES,
+                        value=int(defaults.get(dog, 0)), step=1, key=f"{key_prefix}_n_{dog}",
+                    ))
+            if len(picked) > 1:
+                st.caption(f"Total retrieves: {sum(counts.values())}")
+    return counts
 
 
 def render_species_input_grid(defaults: dict | None = None, key_prefix: str = "species") -> dict:
@@ -1783,6 +1881,24 @@ def render_today_numbers(df: pd.DataFrame) -> None:
     )
 
 
+def render_dog_retrieves_summary(df: pd.DataFrame) -> None:
+    """Club-wide dog retrieves: one total plus per-dog totals (dogs, not people). Hidden until a hunt has dogs."""
+    if df is None or df.empty or dogs_mod.COLUMN not in df.columns:
+        return
+    rows = dogs_mod.dog_totals(df[dogs_mod.COLUMN])
+    total = sum(r["Retrieves"] for r in rows)
+    if not any(r["Hunts"] for r in rows):
+        return
+    st.subheader("🐕 Dog Retrieves")
+    c1, c2 = st.columns(2)
+    c1.metric("Total Retrieves", f"{total:,}")
+    c2.metric("Hunts With Dogs", int(sum(1 for v in df[dogs_mod.COLUMN] if v)))
+    chart = pd.DataFrame(rows)
+    fig = px.bar(chart, x="Dog", y="Retrieves", text_auto=True, hover_data=["Hunts"],
+                 title="Retrieves by Dog", color_discrete_sequence=["#1B3A2A"])
+    st.plotly_chart(fig, use_container_width=True)
+
+
 def render_harvest_vs_weather(df: pd.DataFrame) -> None:
     """Harvest vs weather: per day (charts) and per hunt (table). Counts only, no hunter names.
     Hunts with missing / unverified weather are flagged and left out of the charts, never guessed."""
@@ -2088,6 +2204,9 @@ def main():
                 st.session_state.auto_rainfall = rain_val
             st.session_state.rainfall_autofill_date = hunt_date
 
+        # ==================== DOGS (outside the form so a tapped dog shows its stepper right away) ====================
+        dog_counts = render_dog_retrieves_input(key_prefix="dogs_new")
+
         # ==================== SUBMIT FORM ====================
         with st.form("submit_form", clear_on_submit=False):
             c2, c3 = st.columns(2)
@@ -2131,7 +2250,8 @@ def main():
                 "temp_low": int(temp_low),
                 "river_level": river_level.strip(),
                 "rainfall": float(rainfall),
-                "notes": notes.strip()
+                "notes": notes.strip(),
+                "dog_retrieves": dict(dog_counts),
             }
             for sp in SPECIES:
                 data[SPECIES_COLS[sp]] = species_counts.get(sp, 0)
@@ -2156,6 +2276,10 @@ def main():
                 notify_new_hunt_async(new_id, st.session_state.username)
                 hunt_total = sum(species_counts.values())
                 st.success(f"🎉 Hunt #{new_id} saved! Hunt total: {hunt_total} ducks")
+                if dog_counts and not data.get("_dog_retrieves_skipped"):
+                    st.info("🐕 Dog retrieves saved: " + dogs_mod.format_dogs(dog_counts))
+                if data.get("_dog_retrieves_skipped"):
+                    st.warning("The hunt saved, but dog retrieves couldn't be stored yet (the database update for dogs hasn't been applied).")
                 if weather_filled:
                     st.info("Filled from the farm for " + data["date"] + ": " + ", ".join(weather_filled) + ".")
                 if weather_missing:
@@ -2735,9 +2859,14 @@ def main():
         display_cols = ["id", "date", "season", "location", "daily_total", "hunters", "wind", "river_level"]
         disp = df[display_cols].copy()
         disp.columns = ["ID", "Date", "Season", "Location", "Ducks", "Hunters", "Wind", "River"]
+        if dogs_mod.COLUMN in df.columns:
+            disp["Dogs"] = df[dogs_mod.COLUMN].apply(dogs_mod.format_dogs)
         st.dataframe(disp, use_container_width=True, hide_index=True)
 
-        csv = df.to_csv(index=False)
+        csv_df = df.copy()
+        if dogs_mod.COLUMN in csv_df.columns:
+            csv_df[dogs_mod.COLUMN] = csv_df[dogs_mod.COLUMN].apply(lambda d: json.dumps(d) if d else "")
+        csv = csv_df.to_csv(index=False)
         st.download_button("⬇️ Download CSV", csv, f"hunt_log_{datetime.now().strftime('%Y%m%d')}.csv", "text/csv")
 
         st.divider()
@@ -2756,6 +2885,8 @@ def main():
                     st.write(f"**Location:** {details.get('location') or '—'}")
                     st.write(f"**Weather:** {details.get('wind') or '—'} | High {details.get('temp_high')}° / Low {details.get('temp_low')}° | River: {details.get('river_level') or '—'}")
                     st.write(f"**Hunters:** {', '.join(details.get('hunters', [])) or '—'}")
+                    _dog_line = dogs_mod.format_dogs(details.get("dog_retrieves"))
+                    st.write(f"**🐕 Dog retrieves:** {_dog_line or '—'}")
                     if details.get("notes"):
                         st.info(details["notes"])
 
@@ -2763,6 +2894,7 @@ def main():
                     if not is_admin:
                         st.warning("Viewers cannot edit.")
                     else:
+                        e_dogs = render_dog_retrieves_input(details.get("dog_retrieves"), key_prefix=f"dogs_edit_{sel_id}")
                         with st.form(f"edit_{sel_id}"):
                             e_date = st.date_input("Date", value=datetime.strptime(details["date"], "%Y-%m-%d").date())
                             e_loc = location_picker(
@@ -2790,7 +2922,8 @@ def main():
                                 edit_data = {
                                     "date": e_date.isoformat(), "location": e_loc, "wind": e_wind.strip(),
                                     "temp_high": int(e_high), "temp_low": int(e_low),
-                                    "river_level": e_river.strip(), "notes": e_notes.strip()
+                                    "river_level": e_river.strip(), "notes": e_notes.strip(),
+                                    "dog_retrieves": dict(e_dogs),
                                 }
                                 for sp in SPECIES:
                                     edit_data[SPECIES_COLS[sp]] = e_counts.get(sp, 0)
@@ -2844,6 +2977,11 @@ def main():
         weekly = rollup.weekly_rollup(daily).rename(columns={"ducks": "Ducks", "days": "Days Hunted"})
         fig_bar = px.bar(weekly, x="Week", y="Ducks", text_auto=True, hover_data=["Days Hunted"], title="Ducks by Week")
         st.plotly_chart(fig_bar, use_container_width=True)
+
+        try:
+            render_dog_retrieves_summary(df)
+        except Exception as exc:
+            st.caption(f"Dog retrieves are unavailable right now ({type(exc).__name__}).")
 
         st.divider()
         try:
