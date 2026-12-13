@@ -1,6 +1,6 @@
 """Dog retrieves — which club dogs were on a hunt and how many retrieves each made.
 
-Stored per hunt as a small JSON object, e.g. {"Chica": 4, "Dolly": 2}.
+Stored per hunt as a small JSON object, e.g. {"Cheeka": 4, "Dolly": 2}.
 A dog that is in the object was on the hunt (0 retrieves is valid); a dog that is
 missing from it was not. No dogs on the hunt -> NULL / empty.
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 
-CLUB_DOGS = ["Chica", "Dolly", "Meeka", "Livvy"]
+CLUB_DOGS = ["Cheeka", "Dolly", "Meeka", "Livvy"]
 MAX_RETRIEVES = 99
 COLUMN = "dog_retrieves"
 
@@ -54,7 +54,7 @@ def to_db(dogs: dict | None) -> dict[str, int] | None:
 
 
 def format_dogs(dogs, sep: str = " \u00b7 ") -> str:
-    """'Chica 4 \u00b7 Dolly 2' (empty string when no dogs)."""
+    """'Cheeka 4 \u00b7 Dolly 2' (empty string when no dogs)."""
     d = parse_dog_retrieves(dogs)
     return sep.join(f"{name} {n}" for name, n in d.items())
 

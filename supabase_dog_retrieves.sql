@@ -1,7 +1,7 @@
 -- Dog retrieves per hunt (DD Hunt Tracker).
 -- NOT applied yet. Run once in the Supabase SQL editor (project fkkmjfzjhoigqwimmdcq) after Jeff approves.
 --
--- Shape: a JSON object of dog name -> number of retrieves, e.g. {"Chica": 4, "Dolly": 2}.
+-- Shape: a JSON object of dog name -> number of retrieves, e.g. {"Cheeka": 4, "Dolly": 2}.
 --   * a dog that is present in the object was on the hunt (0 retrieves is valid)
 --   * a dog that is missing was not on the hunt
 --   * NULL = no dogs on the hunt (every existing row stays NULL)
@@ -24,4 +24,4 @@ begin
 end $$;
 
 comment on column public.hunts.dog_retrieves is
-  'Dog name -> retrieves on this hunt, e.g. {"Chica": 4, "Dolly": 2}. NULL = no dogs on the hunt.';
+  'Dog name -> retrieves on this hunt, e.g. {"Cheeka": 4, "Dolly": 2}. NULL = no dogs on the hunt.';
