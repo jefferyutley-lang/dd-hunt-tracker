@@ -26,6 +26,7 @@ import weather_fill
 import dog_retrieves as dogs_mod
 import hunt_numbers
 import season_history as yoy
+import season_over_season as sos
 from dog_retrieves import CLUB_DOGS
 
 from club_auth import (
@@ -2171,6 +2172,85 @@ def render_harvest_vs_weather(df: pd.DataFrame) -> None:
                      "rain": "Rain in", "missing": "Missing"}), hide_index=True, use_container_width=True)
 
 
+def render_season_over_season(hunts_all: pd.DataFrame) -> None:
+    """Reports tab: daily tracking year over year + Season over Season CSV / PDF downloads. Per hunting day, no names."""
+    hist = get_season_history_df()
+    days = yoy.all_season_days(hunts_all, hist)
+    cur, prev = sos.season_pair(days)
+    if not cur or not prev:
+        return
+    as_of = pd.Timestamp(club_today())
+    st.divider()
+    st.subheader("📆 Season over Season")
+    st.caption(f"Daily tracking, year over year: each date of {cur} lined up with the same calendar date of {prev}. "
+               "Club totals per hunting day (all blinds combined). Birds = ducks + geese. Days hunted and average per day "
+               "count regular-season days only; youth days are shown separately.")
+    t = sos.today_line(days, cur, prev, as_of)
+    label = f"{as_of.strftime('%b')} {as_of.day}"
+    pct = f" ({t['pct']:+d}%)" if t["pct"] is not None else ""
+    status = "even with last year" if t["status"] == "even" else f"{abs(t['diff'])} {t['status']}{pct}"
+    def _yn(n):
+        return f" (+{n} youth)" if n else ""
+    st.markdown(
+        "<div style='background:#F7F4EA;border:1px solid #c5c0b0;border-left:5px solid #1B3A2A;border-radius:12px;"
+        "padding:10px 12px;margin:4px 0 10px 0;color:#1B3A2A'>"
+        f"<div style='font-size:.8rem'>Today ({label}) vs same day last year</div>"
+        f"<div style='font-size:1.35rem;font-weight:700'>{t['cur_birds']} vs {t['prev_birds']} birds · {status}</div>"
+        f"<div style='font-size:.78rem;color:#5b5b52'>{cur}: {t['cur_days']} days{_yn(t['cur_youth_days'])} · "
+        f"{prev}: {t['prev_days']} days{_yn(t['prev_youth_days'])}</div></div>",
+        unsafe_allow_html=True)
+
+    track = sos.daily_tracking(days, cur, prev, as_of)
+    # compact chart: daily bars for both seasons + running-total lines
+    from plotly.subplots import make_subplots
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    xs = [pd.Timestamp(d) for d in track["cur_date"]]
+    fig.add_bar(x=xs, y=[v if pd.notna(v) else None for v in track["cur_birds"]], name=f"{cur} daily",
+                marker_color=YOY_COLORS[0], secondary_y=False)
+    fig.add_bar(x=xs, y=[v if pd.notna(v) else None for v in track["prev_birds"]], name=f"{prev} daily",
+                marker_color="#E0B48A", secondary_y=False)
+    fig.add_scatter(x=xs, y=[v if pd.notna(v) else None for v in track["cur_run"]], name=f"{cur} running total",
+                    mode="lines+markers", line=dict(color=YOY_COLORS[0], width=2.5), marker=dict(size=4), secondary_y=True)
+    fig.add_scatter(x=xs, y=[v if pd.notna(v) else None for v in track["prev_run"]], name=f"{prev} running total",
+                    mode="lines+markers", line=dict(color=YOY_COLORS[1], width=2.5, dash="dash"), marker=dict(size=4),
+                    secondary_y=True)
+    fig.add_vline(x=(as_of + pd.Timedelta(hours=12)).timestamp() * 1000, line_dash="dot", line_color="#5b5b52")
+    fig.add_annotation(x=as_of + pd.Timedelta(hours=12), y=1.0, yref="paper", text="today", showarrow=False,
+                       font=dict(size=10, color="#5b5b52"), xanchor="left")
+    fig.update_layout(barmode="group", height=400, bargap=0.15,
+                      legend=dict(orientation="h", yanchor="top", y=-0.12, x=0, title_text="", font=dict(size=10)),
+                      margin=dict(t=30, l=10, r=10, b=10), hovermode="x unified")
+    fig.update_xaxes(tickformat="%b %-d")
+    fig.update_yaxes(title_text="Birds / day", secondary_y=False, rangemode="tozero")
+    fig.update_yaxes(title_text="Running total", secondary_y=True, showgrid=False, rangemode="tozero")
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+    st.markdown("**Day by day**")
+    st.caption("Each date shows that day's birds on the first line and the season running total underneath. "
+               "+/− is this season's running total minus last season's on the same calendar date. "
+               "– means that season did not hunt that date.")
+    st.markdown(sos.table_html(track, cur, prev, as_of), unsafe_allow_html=True)
+
+    st.markdown("**Downloads**")
+    stamp = as_of.strftime("%Y%m%d")
+    st.download_button("⬇️ Day-by-day CSV (with weather)", sos.csv_bytes(track, cur, prev),
+                       f"DD_Season_over_Season_Daily_{cur}_vs_{prev}_{stamp}.csv", "text/csv",
+                       use_container_width=True, key="sos_csv",
+                       help="The day-by-day table plus wind, high/low, river and rain for both seasons")
+    if st.button("📄 Build Season over Season PDF", key="sos_pdf_btn", use_container_width=True,
+                 help="Summary cards, same-point comparison, cumulative, monthly and weather charts, daily tracking"):
+        with st.spinner("Building PDF…"):
+            try:
+                import reports  # noqa: F401  (charts)
+                st.session_state["sos_pdf"] = sos.build_sos_pdf(days, as_of)
+            except Exception as e:
+                st.error(f"Could not build the PDF: {e}")
+    if st.session_state.get("sos_pdf"):
+        st.download_button("⬇️ Download Season over Season PDF", st.session_state["sos_pdf"],
+                           f"DD_Season_over_Season_{cur}_vs_{prev}_{stamp}.pdf", "application/pdf",
+                           use_container_width=True, type="primary", key="sos_pdf_dl")
+
+
 def gather_report_data() -> dict:
     """Live data for reports.py, from the same getters the pages use."""
     runs = get_well_runs()
@@ -3258,6 +3338,8 @@ def main():
                 f"⬇️ Download {ready['name']}", ready["data"], ready["name"], ready["mime"],
                 use_container_width=True, type="primary", key="rep_download",
             )
+
+        render_season_over_season(hunts_all)
 
         st.info("**eBird tip:** The CSV is formatted for easy import into eBird. Adjust 'Protocol' or add exact location coordinates as needed before uploading.")
 

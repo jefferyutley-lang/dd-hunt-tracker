@@ -95,7 +95,16 @@ def hunts_days(hunts: pd.DataFrame) -> pd.DataFrame:
     d["geese_species"] = ""
     d["youth"] = d["date"].isin(youth_dates)
     d["corp"] = False
-    d["note"] = ""
+    # short day notes for the Season over Season view: skip youth remarks (shown as the Youth flag)
+    day_notes = {}
+    if "notes" in notes.columns:
+        for dt, txt in zip(notes["date"], notes["notes"].fillna("").astype(str)):
+            txt = txt.strip()
+            if txt and "youth" not in txt.lower():
+                day_notes.setdefault(dt, [])
+                if txt not in day_notes[dt]:
+                    day_notes[dt].append(txt)
+    d["note"] = ["; ".join(day_notes.get(dt, [])) for dt in d["date"]]
     d["date"] = pd.to_datetime(d["date"]).dt.normalize()
     return d.sort_values(["season", "date"]).reset_index(drop=True)[DAY_COLUMNS]
 
