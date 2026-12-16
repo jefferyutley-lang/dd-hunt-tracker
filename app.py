@@ -25,6 +25,7 @@ import hunt_rollup as rollup
 import weather_fill
 import dog_retrieves as dogs_mod
 import hunt_numbers
+import season_history as yoy
 from dog_retrieves import CLUB_DOGS
 
 from club_auth import (
@@ -404,6 +405,40 @@ def init_db():
     except sqlite3.OperationalError:
         pass
 
+    # Season history (past seasons kept as daily club totals) - local SQLite fallback
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS season_daily_harvest (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season TEXT NOT NULL,
+            harvest_date TEXT NOT NULL,
+            ducks INTEGER NOT NULL DEFAULT 0,
+            geese INTEGER NOT NULL DEFAULT 0,
+            geese_species TEXT,
+            youth INTEGER NOT NULL DEFAULT 0,
+            corp INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT '',
+            wind TEXT, wind_mph REAL, wind_dir TEXT,
+            high_temp INTEGER, low_temp INTEGER,
+            river_level TEXT, river_ft REAL, rainfall REAL,
+            UNIQUE (season, harvest_date)
+        )
+    """)
+    try:
+        if c.execute("SELECT COUNT(*) FROM season_daily_harvest").fetchone()[0] == 0:
+            seed_path = BASE_DIR / "season_history_seed.json"
+            if seed_path.exists():
+                for r in json.loads(seed_path.read_text()):
+                    c.execute("""INSERT OR IGNORE INTO season_daily_harvest
+                        (season, harvest_date, ducks, geese, geese_species, youth, corp, note, wind, wind_mph, wind_dir,
+                         high_temp, low_temp, river_level, river_ft, rainfall)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (r["season"], r["harvest_date"], r["ducks"], r["geese"], r.get("geese_species"),
+                         int(bool(r.get("youth"))), int(bool(r.get("corp"))), r.get("note") or "", r.get("wind"),
+                         r.get("wind_mph"), r.get("wind_dir"), r.get("high_temp"), r.get("low_temp"),
+                         r.get("river_level"), r.get("river_ft"), r.get("rainfall")))
+    except Exception:
+        pass
+
     # Dog retrieves (JSON text) if missing (migration)
     try:
         c.execute("ALTER TABLE hunts ADD COLUMN dog_retrieves TEXT")
@@ -523,6 +558,20 @@ def get_all_hunts_df(season_filter: str | None = None) -> pd.DataFrame:
 
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     return df
+
+
+def get_season_history_df() -> pd.DataFrame:
+    """Past-season daily club totals (season_daily_harvest). Empty if the table isn't there yet."""
+    try:
+        if use_supabase():
+            rows = get_supabase_client().table("season_daily_harvest").select("*").order("harvest_date").execute().data or []
+            return pd.DataFrame(rows)
+        conn = get_db_connection()
+        df = pd.read_sql_query("SELECT * FROM season_daily_harvest ORDER BY harvest_date", conn)
+        conn.close()
+        return df
+    except Exception:
+        return pd.DataFrame()
 
 
 def add_hunt(data: dict, hunters: list[str]) -> int:
@@ -1937,6 +1986,129 @@ def render_dog_retrieves_summary(df: pd.DataFrame) -> None:
     st.plotly_chart(fig, use_container_width=True)
 
 
+YOY_COLORS = ["#1B3A2A", "#B5651D", "#3B6EA5", "#7A8450"]
+
+
+def render_year_over_year(hunts_all: pd.DataFrame) -> None:
+    """Year-over-year: past seasons (season_daily_harvest) vs seasons logged in the app. Per hunting day, no names."""
+    hist = get_season_history_df()
+    days = yoy.all_season_days(hunts_all, hist)
+    seasons = sorted(days["season"].unique().tolist()) if not days.empty else []
+    if len(seasons) < 2:
+        return
+    st.divider()
+    st.subheader("📅 Year over Year")
+    st.caption("Days hunted and average per day count regular-season days only; youth days are shown separately. Birds include youth birds. "
+               "Club totals per hunting day (all blinds that day combined). Birds = ducks + geese. "
+               "Past seasons come from the club's daily totals; this season comes from the hunt reports.")
+
+    # ---- season summary: one cream card per season (fits an iPhone without sideways scrolling)
+    cards = []
+    for sname in seasons:
+        sm = yoy.season_summary(days[days["season"] == sname])
+        bd = sm["best_date"]
+        best_txt = f"{sm['best']} ({bd.strftime('%b')} {bd.day})" if bd is not None else "—"
+        youth_n = int(days.loc[days["season"] == sname, "youth"].sum())
+        days_txt = f"{sm['days']}"
+        youth_txt = f"<div style='font-size:.72rem;color:#5b5b52'>+{youth_n} youth day{'s' if youth_n != 1 else ''}</div>" if youth_n else ""
+        cards.append(
+            "<div style='background:#F7F4EA;border:1px solid #c5c0b0;border-radius:14px;padding:10px 12px;margin:0 0 10px 0;color:#1B3A2A'>"
+            f"<div style='font-weight:700;font-size:1.05rem;margin-bottom:6px'>{sname}</div>"
+            "<div style='display:grid;grid-template-columns:repeat(3,1fr);gap:6px 8px'>"
+            f"<div><div style='font-size:.78rem'>Birds</div><div style='font-size:1.5rem;font-weight:700'>{sm['birds']:,}</div>"
+            f"<div style='font-size:.72rem;color:#5b5b52'>{sm['ducks']} ducks + {sm['geese']} geese</div></div>"
+            f"<div><div style='font-size:.78rem'>Days hunted</div><div style='font-size:1.5rem;font-weight:700'>{days_txt}</div>{youth_txt}</div>"
+            f"<div><div style='font-size:.78rem'>Avg / day</div><div style='font-size:1.5rem;font-weight:700'>{sm['avg']}</div></div>"
+            "</div>"
+            f"<div style='font-size:.85rem;margin-top:6px'>Best day: <b>{best_txt}</b></div>"
+            "</div>")
+    st.markdown("".join(cards), unsafe_allow_html=True)
+
+    cur, prev = seasons[-1], seasons[-2]
+    cur_days = days[days["season"] == cur]
+    prev_days = days[days["season"] == prev]
+
+    # ---- same point last season
+    as_of = pd.Timestamp(club_today())
+    a = yoy.through_same_date(days, cur, as_of)
+    b = yoy.through_same_date(days, prev, as_of)
+    label = f"{pd.Timestamp(as_of).strftime('%b')} {pd.Timestamp(as_of).day}"
+    st.markdown(f"**Same point last season — through {label}**")
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"{cur} birds", f"{a['birds']:,}", help=f"{a['days']} days hunted")
+    diff = a["birds"] - b["birds"]
+    c2.metric(f"{prev} birds", f"{b['birds']:,}", help=f"{b['days']} days hunted")
+    pct = (diff / b["birds"] * 100) if b["birds"] else None
+    c3.metric(f"{cur} vs {prev}", f"{diff:+,}", delta=(f"{pct:+.0f}%" if pct is not None else None), delta_color="normal")
+    def _youth_note(x):
+        return f" (+{x['youth_days']} youth)" if x.get("youth_days") else ""
+    st.caption(f"Days hunted through {label} (regular season): {cur} {a['days']}{_youth_note(a)} · {prev} {b['days']}{_youth_note(b)}.")
+
+    # ---- cumulative chart aligned by calendar (days since Nov 1)
+    fig = px.line(title="Cumulative Birds by Season")
+    for i, sname in enumerate(seasons):
+        c = yoy.cumulative(days[days["season"] == sname])
+        fig.add_scatter(x=c["idx"], y=c["cum"], mode="lines+markers", name=sname,
+                        line=dict(color=YOY_COLORS[i % len(YOY_COLORS)], width=3),
+                        customdata=[d.strftime("%b ") + str(d.day) for d in c["date"]],
+                        hovertemplate="%{customdata}: %{y} birds<extra>" + sname + "</extra>")
+    ticks = [(pd.Timestamp(2025, 11, 1) + pd.Timedelta(days=k)) for k in range(0, 93, 14)]
+    fig.update_xaxes(tickvals=[k for k in range(0, 93, 14)],
+                     ticktext=[t.strftime("%b ") + str(t.day) for t in ticks], title="Date")
+    fig.update_yaxes(title="Birds (season to date)")
+    fig.update_layout(legend_title_text="")
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    st.caption("Seasons are lined up by calendar date, so the same point of the season lines up across years.")
+
+    # ---- monthly comparison
+    m = yoy.monthly(days[days["season"].isin([prev, cur])])
+    figm = px.bar(m, x="Month", y="Birds", color="Season", barmode="group", text_auto=True,
+                  title="Birds by Month", color_discrete_sequence=YOY_COLORS,
+                  category_orders={"Month": ["Nov", "Dec", "Jan"]})
+    figm.update_layout(legend_title_text="")
+    st.plotly_chart(figm, use_container_width=True, config={"displayModeBar": False})
+    if pd.Timestamp(as_of).month == 12 or pd.Timestamp(as_of).month == 11:
+        st.caption(f"{cur} is still in progress, so this month and later months are partial.")
+
+    # ---- harvest vs weather across seasons
+    st.markdown("**Harvest vs. weather, both seasons**")
+    both = days[days["season"].isin([prev, cur])]
+    wd = yoy.by_wind_direction(both)
+    if not wd.empty:
+        figw = px.bar(wd, x="Wind from", y="Avg birds / day", color="Season", barmode="group",
+                      hover_data=["Days"], text="Days", title="Average Birds per Day by Wind Direction",
+                      color_discrete_sequence=YOY_COLORS,
+                      category_orders={"Wind from": yoy.DIR8_ORDER})
+        figw.update_layout(legend_title_text="")
+        st.plotly_chart(figw, use_container_width=True, config={"displayModeBar": False})
+    tb = yoy.by_temp_band(both)
+    if not tb.empty:
+        figt = px.bar(tb, x="High temp", y="Avg birds / day", color="Season", barmode="group",
+                      hover_data=["Days"], text="Days", title="Average Birds per Day by Daily High Temperature",
+                      color_discrete_sequence=YOY_COLORS,
+                      category_orders={"High temp": yoy.TEMP_BANDS})
+        figt.update_layout(legend_title_text="")
+        st.plotly_chart(figt, use_container_width=True, config={"displayModeBar": False})
+    st.caption("Labels on the bars are the number of hunting days in that group. Weather for past seasons is the farm's weather for that date.")
+
+    # ---- last season day by day
+    with st.expander(f"{prev} day by day"):
+        t = prev_days.copy()
+        t["Date"] = t["date"].dt.strftime("%a %b ") + t["date"].dt.day.astype(str)
+        t["Flags"] = [("Youth" if yy else "") + (" · " if yy and cc else "") + ("Corp" if cc else "")
+                      for yy, cc in zip(t["youth"], t["corp"])]
+        t["GeeseTxt"] = [f"{int(g)} {sp}".strip() if g else "" for g, sp in zip(t["geese"], t["geese_species"])]
+        show = pd.DataFrame({
+            "Date": t["Date"], "Birds": t["birds"],
+            "Geese": t["GeeseTxt"],
+            "Flags": [(f + (" · " if f and n else "") + n) for f, n in zip(t["Flags"], t["note"])],
+            "Wind": [f"{int(v)} mph {d}" if pd.notna(v) and isinstance(d_, str) else "" for v, d_, d in zip(t["wind_mph"], t["wind_dir"], t["wind_dir"])],
+            "Hi/Lo": [f"{int(h)}/{int(l)}" if pd.notna(h) and pd.notna(l) else "" for h, l in zip(t["high"], t["low"])],
+            "River ft": t["river_ft"],
+        })
+        st.dataframe(show, hide_index=True, use_container_width=True)
+
+
 def render_harvest_vs_weather(df: pd.DataFrame) -> None:
     """Harvest vs weather: per day (charts) and per hunt (table). Counts only, no hunter names.
     Hunts with missing / unverified weather are flagged and left out of the charts, never guessed."""
@@ -3024,6 +3196,11 @@ def main():
             render_dog_retrieves_summary(df)
         except Exception as exc:
             st.caption(f"Dog retrieves are unavailable right now ({type(exc).__name__}).")
+
+        try:
+            render_year_over_year(get_all_hunts_df())
+        except Exception as exc:
+            st.caption(f"Year over year is unavailable right now ({type(exc).__name__}).")
 
         st.divider()
         try:
