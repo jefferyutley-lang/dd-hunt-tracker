@@ -111,13 +111,22 @@ def all_season_days(hunts: pd.DataFrame, hist: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values(["season", "date"]).reset_index(drop=True)
 
 
+def regular_days(days: pd.DataFrame) -> pd.DataFrame:
+    """Days that count as hunting days: youth season days are left out (Jeff's note counts regular-season days)."""
+    if days is None or days.empty or "youth" not in days.columns:
+        return days
+    return days[~days["youth"].map(_b)]
+
+
 def season_summary(days: pd.DataFrame) -> dict:
+    """Birds include youth birds and geese; days hunted and avg/day count regular-season days only."""
     if days is None or days.empty:
-        return {"birds": 0, "ducks": 0, "geese": 0, "days": 0, "avg": 0.0, "best": 0, "best_date": None}
+        return {"birds": 0, "ducks": 0, "geese": 0, "days": 0, "youth_days": 0, "avg": 0.0, "best": 0, "best_date": None}
     best = days.sort_values(["birds", "date"], ascending=[False, False]).iloc[0]
     birds = int(days["birds"].sum())
+    n = int(len(regular_days(days)))
     return {"birds": birds, "ducks": int(days["ducks"].sum()), "geese": int(days["geese"].sum()),
-            "days": int(len(days)), "avg": round(birds / len(days), 1),
+            "days": n, "youth_days": int(len(days)) - n, "avg": round(birds / n, 1) if n else 0.0,
             "best": int(best["birds"]), "best_date": best["date"]}
 
 
@@ -145,8 +154,9 @@ def through_same_date(days: pd.DataFrame, season: str, as_of) -> dict:
     except ValueError:
         cutoff = pd.Timestamp(year=cutoff_year, month=as_of.month, day=28)
     part = s[s["date"] <= cutoff]
+    reg = regular_days(part)
     return {"birds": int(part["birds"].sum()), "ducks": int(part["ducks"].sum()),
-            "days": int(len(part)), "cutoff": cutoff}
+            "days": int(len(reg)), "youth_days": int(len(part)) - int(len(reg)), "cutoff": cutoff}
 
 
 MONTHS = [(11, "Nov"), (12, "Dec"), (1, "Jan")]

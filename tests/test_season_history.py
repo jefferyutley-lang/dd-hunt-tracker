@@ -58,7 +58,8 @@ def test_same_point_last_season():
     days = yoy.all_season_days(hunts(), hist())
     assert sorted(days["season"].unique()) == ["2025-26", "2026-27"]
     b = yoy.through_same_date(days, "2025-26", "2026-12-15")
-    assert b["birds"] == 254 and b["days"] == 11 and b["cutoff"] == pd.Timestamp("2025-12-15")
+    # 11 dates through Dec 15 last season, 2 of them youth days -> 9 regular days
+    assert b["birds"] == 254 and b["days"] == 9 and b["youth_days"] == 2 and b["cutoff"] == pd.Timestamp("2025-12-15")
     a = yoy.through_same_date(days, "2026-27", "2026-12-15")
     assert a["birds"] == 19 + 50 + 1 + 19
 
@@ -83,3 +84,18 @@ def test_alignment_and_breakdowns():
     assert set(wd["Wind from"]).issubset(set(yoy.DIR8_ORDER))
     tb = yoy.by_temp_band(days)
     assert set(tb["High temp"]).issubset(set(yoy.TEMP_BANDS))
+
+
+def test_day_counts_exclude_youth_days_but_birds_include_them():
+    d = yoy.history_days(hist())
+    sm = yoy.season_summary(d)
+    assert sm["birds"] == 799
+    assert sm["days"] == 37 and sm["youth_days"] == 2
+    assert sm["avg"] == 21.6
+
+
+def test_current_season_day_count_excludes_youth_too():
+    days = yoy.all_season_days(hunts(), hist())
+    sm = yoy.season_summary(days[days["season"] == "2026-27"])
+    assert sm["days"] == 3 and sm["youth_days"] == 1
+    assert sm["birds"] == 19 + 50 + 1 + 19

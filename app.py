@@ -1998,7 +1998,8 @@ def render_year_over_year(hunts_all: pd.DataFrame) -> None:
         return
     st.divider()
     st.subheader("📅 Year over Year")
-    st.caption("Club totals per hunting day (all blinds that day combined). Birds = ducks + geese. "
+    st.caption("Days hunted and average per day count regular-season days only; youth days are shown separately. Birds include youth birds. "
+               "Club totals per hunting day (all blinds that day combined). Birds = ducks + geese. "
                "Past seasons come from the club's daily totals; this season comes from the hunt reports.")
 
     # ---- season summary: one cream card per season (fits an iPhone without sideways scrolling)
@@ -2009,7 +2010,7 @@ def render_year_over_year(hunts_all: pd.DataFrame) -> None:
         best_txt = f"{sm['best']} ({bd.strftime('%b')} {bd.day})" if bd is not None else "—"
         youth_n = int(days.loc[days["season"] == sname, "youth"].sum())
         days_txt = f"{sm['days']}"
-        youth_txt = f"<div style='font-size:.72rem;color:#5b5b52'>incl. {youth_n} youth</div>" if youth_n else ""
+        youth_txt = f"<div style='font-size:.72rem;color:#5b5b52'>+{youth_n} youth day{'s' if youth_n != 1 else ''}</div>" if youth_n else ""
         cards.append(
             "<div style='background:#F7F4EA;border:1px solid #c5c0b0;border-radius:14px;padding:10px 12px;margin:0 0 10px 0;color:#1B3A2A'>"
             f"<div style='font-weight:700;font-size:1.05rem;margin-bottom:6px'>{sname}</div>"
@@ -2039,7 +2040,9 @@ def render_year_over_year(hunts_all: pd.DataFrame) -> None:
     c2.metric(f"{prev} birds", f"{b['birds']:,}", help=f"{b['days']} days hunted")
     pct = (diff / b["birds"] * 100) if b["birds"] else None
     c3.metric(f"{cur} vs {prev}", f"{diff:+,}", delta=(f"{pct:+.0f}%" if pct is not None else None), delta_color="normal")
-    st.caption(f"Days hunted through {label}: {cur} {a['days']} · {prev} {b['days']}.")
+    def _youth_note(x):
+        return f" (+{x['youth_days']} youth)" if x.get("youth_days") else ""
+    st.caption(f"Days hunted through {label} (regular season): {cur} {a['days']}{_youth_note(a)} · {prev} {b['days']}{_youth_note(b)}.")
 
     # ---- cumulative chart aligned by calendar (days since Nov 1)
     fig = px.line(title="Cumulative Birds by Season")
