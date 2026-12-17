@@ -30,6 +30,8 @@ CLUB_USERS = {
     "andrew": {"pw": "andrew123", "role": "admin"},
     "kyle": {"pw": "kyle123", "role": "admin"},
     "adam": {"pw": "adam123", "role": "admin"},
+    "adam@adamhaleyrealty.com": {"pw": "adam123", "role": "admin"},
+    "adam@haleyauctionsandrealty.com": {"pw": "adam123", "role": "admin"},
     "justin": {"pw": "justin123", "role": "admin"},
     "mcguire": {"pw": "mcguire123", "role": "admin"},
     "caleb": {"pw": "caleb123", "role": "admin"},
@@ -41,6 +43,8 @@ CLUB_USERS = {
 LOGIN_DISPLAY_NAMES = {
     "jeffery.utley@gmail.com": "jeff",
     "admin@ddhunt.com": "jeff",
+    "adam@adamhaleyrealty.com": "adam",
+    "adam@haleyauctionsandrealty.com": "adam",
     "calebjutley@icloud.com": "caleb",
     "penick.river@icloud.com": "penick",
 }
@@ -94,9 +98,28 @@ def authenticate(username: str, password: str) -> tuple[str, str, str] | None:
     """Return (login_key, display_name, role) if the credentials match."""
     key = (username or "").strip().lower()
     rec = CLUB_USERS.get(key)
-    if rec and password is not None and rec["pw"] == password:
+    if rec and rec["pw"] == (password or "").strip():
         return key, club_display_name(key), rec["role"]
     return None
+
+
+FAILED_LOGIN_USERNAME_MAX = 80
+
+
+def login_failure_reason(username: str) -> str:
+    """Why a login failed: 'unknown_user' or 'bad_password'. Never inspects the password."""
+    key = (username or "").strip().lower()
+    return "bad_password" if key in CLUB_USERS else "unknown_user"
+
+
+def failed_login_log_line(username: str, source: str = "login") -> str:
+    """One log line for a failed sign-in: attempted username (trimmed, max 80 chars) + reason.
+
+    The password is never included, nor its length or any characters from it.
+    """
+    shown = (username or "").strip()[:FAILED_LOGIN_USERNAME_MAX]
+    shown = "".join(c if c.isprintable() else "?" for c in shown)
+    return f"login failed ({source}): username={shown!r} reason={login_failure_reason(username)}"
 
 
 def _supabase_env():

@@ -32,8 +32,10 @@ from dog_retrieves import CLUB_DOGS
 from club_auth import (
     AUTH_COOKIE,
     AUTH_DAYS,
+    authenticate,
     CLUB_USERS,
     club_display_name as _club_display_name,
+    failed_login_log_line as _failed_login_log_line,
     club_role as _club_role,
     issue_auth_session,
     lookup_auth_session,
@@ -1899,9 +1901,10 @@ def show_login():
         p = st.text_input("Password", type="password", autocomplete="current-password")
         stay = st.checkbox("Stay logged in", value=True)
         if st.form_submit_button("Login", use_container_width=True):
-            key = (u or "").strip().lower()
-            rec = CLUB_USERS.get(key)
-            if rec and rec["pw"] == p:
+            result = authenticate(u, p)
+            if result:
+                key = result[0]
+                rec = CLUB_USERS[key]
                 display = _club_display_name(key)
                 token = None
                 if stay:
@@ -1920,6 +1923,7 @@ def show_login():
                 record_login(display, login_key=key)
                 st.rerun()
             else:
+                print(_failed_login_log_line(u, "app fallback"), flush=True)
                 st.error("Invalid login. Please use your assigned username and password.")
     st.caption("Sign in with your email or club username. Stay logged in keeps you signed in on this phone or computer for 30 days.")
 

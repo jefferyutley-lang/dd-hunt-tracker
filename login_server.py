@@ -24,6 +24,7 @@ from club_auth import (
     AUTH_COOKIE,
     SESSION_HOURS,
     authenticate,
+    failed_login_log_line,
     clear_cookie_header,
     issue_auth_session,
     lookup_auth_session,
@@ -320,6 +321,8 @@ class LoginHandler(BaseHTTPRequestHandler):
 
         result = authenticate(username, password)
         if not result:
+            sys.stderr.write(failed_login_log_line(username, "login page") + "\n")
+            sys.stderr.flush()
             self._send_html(200, render_login_page(INVALID_LOGIN_MSG, username=username))
             return
 
