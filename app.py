@@ -27,6 +27,7 @@ import dog_retrieves as dogs_mod
 import hunt_numbers
 import season_history as yoy
 import season_over_season as sos
+import blinds
 from dog_retrieves import CLUB_DOGS
 
 from club_auth import (
@@ -2723,6 +2724,13 @@ def main():
             )
         else:
             st.caption("Overview map not found in farm_maps/.")
+
+        # Blind locations (spots + facing) on the master schematic
+        try:
+            blinds.render_blinds_section(st, FARM_MAPS_DIR)
+        except Exception as exc:  # never let the blinds section take Farm Plans down
+            st.caption(f"Blind locations are unavailable right now ({type(exc).__name__}).")
+        st.divider()
 
         # Food-plot planting map — one file per year when available
         planting_path = None
