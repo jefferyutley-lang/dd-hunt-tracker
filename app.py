@@ -67,6 +67,8 @@ SPECIES_COLS = {sp: sp.lower().replace(" ", "_") + "_count" for sp in SPECIES}
 LOCATION_OPTIONS = [
     "South Block",
     "Money",
+    "Old Money",
+    "Train Wreck",
     "Refuge",
     "Willow",
     "Bar Pit",
@@ -80,6 +82,8 @@ LOCATION_OPTIONS = [
 WILDLIFE_LOCATION_OPTIONS = [
     "South Block",
     "Money",
+    "Old Money",
+    "Train Wreck",
     "Refuge",
     "Willow",
     "Bar Pit",
