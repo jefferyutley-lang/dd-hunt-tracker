@@ -5,6 +5,7 @@ tiny login_server process on the 512 MB Render instance.
 
 What it does
   * new-hunt ping when a hunt report is submitted (audience flag, see below)
+  * new wildlife-survey ping when a survey is saved (same audience flag and rules as hunts)
   * sunset + 1 hour reminder to Jeff only, once per club date, only on active
     Missouri South Zone duck-season days (duck_season.py) and only if nothing
     was logged for that date
@@ -134,6 +135,7 @@ class MemoryStore:
         self.subs: dict[str, dict] = {}
         self.events: dict[str, dict] = {}
         self.hunts: list[dict] = list(hunts or [])
+        self.surveys: list[dict] = []
         self._lock = threading.Lock()
 
     def upsert_subscription(self, endpoint, p256dh, auth, username, user_agent="") -> None:
@@ -190,6 +192,12 @@ class MemoryStore:
 
     def hunt_exists_on(self, d: date) -> bool:
         return any(str(h.get("date"))[:10] == d.isoformat() for h in self.hunts)
+
+    def survey_by_id(self, survey_id):
+        for sv in self.surveys:
+            if str(sv.get("id")) == str(survey_id):
+                return dict(sv)
+        return None
 
 
 class SupabaseStore:
@@ -264,6 +272,21 @@ class SupabaseStore:
     def hunt_exists_on(self, d: date) -> bool:
         rows = self.c.table("hunts").select("id").eq("date", d.isoformat()).limit(1).execute().data or []
         return bool(rows)
+
+    def survey_by_id(self, survey_id):
+        rows = (self.c.table("wildlife_surveys")
+                .select("id, observed_at, location, wildlife_survey_sightings(species)")
+                .eq("id", survey_id).limit(1).execute().data or [])
+        if not rows:
+            return None
+        row = dict(rows[0])
+        seen = []
+        for sg in row.pop("wildlife_survey_sightings", None) or []:
+            sp = (sg.get("species") or "").strip() if isinstance(sg, dict) else ""
+            if sp and sp not in seen:
+                seen.append(sp)
+        row["species"] = seen
+        return row
 
 
 def default_store():
@@ -361,6 +384,60 @@ def notify_new_hunt(hunt_id, submitter: str = "", store=None, sender: Callable |
         return {"status": "no_subscribers", "audience": audience}
     counts = deliver(subs, make_payload(body, tag=f"hunt-{hunt_id}"), store, sender=sender)
     log(f"new hunt {hunt_id}: audience={audience} sent={counts}")
+    return {"status": "sent", "audience": audience, "counts": counts, "body": body}
+
+
+# ---------------------------------------------------------------- new wildlife-survey ping
+SURVEY_MAX_SPECIES = 6
+
+
+def survey_message(location: str, species: list[str] | None) -> str:
+    """Name-free, like the hunt ping: location + what was seen (surveys record species, not counts)."""
+    loc = (location or "").strip()
+    head = f"Wildlife survey logged: {loc}." if loc else "Wildlife survey logged."
+    seen = []
+    for sp in species or []:
+        sp = (sp or "").strip()
+        if sp and sp not in seen:
+            seen.append(sp)
+    if not seen:
+        return f"{head} Nothing tagged."
+    shown = ", ".join(seen[:SURVEY_MAX_SPECIES])
+    extra = len(seen) - SURVEY_MAX_SPECIES
+    if extra > 0:
+        shown += f" +{extra} more"
+    n = len(seen)
+    return f"{head} Seen: {shown} ({n} species)." if n > 1 else f"{head} Seen: {shown}."
+
+
+def notify_new_survey(survey_id, submitter: str = "", store=None, sender: Callable | None = None) -> dict:
+    """Ping members that a wildlife survey was saved. Same audience flag, submitter rule and
+    per-id dedupe (push_events key survey:<id>) as the hunt ping; names are never included."""
+    if not push_configured():
+        return {"status": "push_not_configured"}
+    store = store or default_store()
+    key = f"survey:{survey_id}"
+    if not store.claim_event(key, "new_survey", f"submitter={submitter}"):
+        return {"status": "duplicate"}
+    try:
+        survey = store.survey_by_id(survey_id)
+    except Exception:
+        store.release_event(key)
+        raise
+    if not survey:
+        store.release_event(key)
+        return {"status": "survey_not_found"}
+    body = survey_message(survey.get("location") or "", survey.get("species") or [])
+
+    audience = new_hunt_audience()
+    if audience == "club":
+        subs = store.list_subscriptions(exclude_usernames=[submitter] if submitter else None)
+    else:
+        subs = store.list_subscriptions(usernames=[JEFF_USERNAME])
+    if not subs:
+        return {"status": "no_subscribers", "audience": audience}
+    counts = deliver(subs, make_payload(body, tag=f"survey-{survey_id}"), store, sender=sender)
+    log(f"new survey {survey_id}: audience={audience} sent={counts}")
     return {"status": "sent", "audience": audience, "counts": counts, "body": body}
 
 

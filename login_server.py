@@ -182,6 +182,9 @@ class LoginHandler(BaseHTTPRequestHandler):
         if path == "/internal/hunt-logged":
             self._handle_internal_hunt()
             return
+        if path == "/internal/survey-logged":
+            self._handle_internal_survey()
+            return
         user = self._session_user()
         if not user:
             self._send_json(401, {"error": "Please sign in again."})
@@ -258,6 +261,29 @@ class LoginHandler(BaseHTTPRequestHandler):
         threading.Thread(target=work, daemon=True).start()
         self._send_json(202, {"queued": True})
 
+    def _handle_internal_survey(self) -> None:
+        """Called by the Streamlit app (same container) right after a wildlife survey is saved.
+        Loopback only, same guard as /internal/hunt-logged."""
+        ip = self.client_address[0]
+        if ip not in ("127.0.0.1", "::1") or self.headers.get("X-Forwarded-For"):
+            self._send_json(403, {"error": "forbidden"})
+            return
+        body = self._read_json() or {}
+        survey_id = body.get("survey_id")
+        if survey_id is None or not str(survey_id).isdigit():
+            self._send_json(400, {"error": "survey_id required"})
+            return
+        submitter = str(body.get("submitter") or "")[:60]
+
+        def work():
+            try:
+                push_notify.notify_new_survey(int(survey_id), submitter, store=get_push_store())
+            except Exception as exc:
+                push_notify.log(f"new-survey notify error ({type(exc).__name__})")
+
+        threading.Thread(target=work, daemon=True).start()
+        self._send_json(202, {"queued": True})
+
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/notifications":
@@ -293,7 +319,7 @@ class LoginHandler(BaseHTTPRequestHandler):
         if path == "/logout":
             self._handle_logout()
             return
-        if path.startswith("/push/") or path == "/internal/hunt-logged":
+        if path.startswith("/push/") or path in ("/internal/hunt-logged", "/internal/survey-logged"):
             self._handle_push_post(path)
             return
         if path not in ("/login", "/login/"):
