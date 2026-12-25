@@ -682,6 +682,30 @@ def notify_new_survey_async(survey_id: int, submitter: str) -> None:
         pass
 
 
+def notify_new_pumping_async(run_id: int, submitter: str) -> None:
+    """Tell the in-container push service a well run was saved (fire and forget; never blocks
+    or fails the form). Same audience flag, submitter rule and name-free wording as the hunt ping."""
+    if not use_supabase():
+        return
+
+    def _post():
+        try:
+            import json as _json
+            import urllib.request as _rq
+
+            req = _rq.Request("http://127.0.0.1:8502/internal/pumping-logged",
+                              data=_json.dumps({"run_id": int(run_id), "submitter": submitter}).encode(),
+                              headers={"Content-Type": "application/json"}, method="POST")
+            _rq.urlopen(req, timeout=5).read()
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_post, daemon=True).start()
+    except Exception:
+        pass
+
+
 def get_hunt_details(hunt_id: int) -> dict:
     if use_supabase():
         client = get_supabase_client()
@@ -1485,21 +1509,29 @@ def get_well_runs() -> list[dict]:
 
 
 def save_well_run(data: dict, run_id: int | None = None):
+    """Insert (run_id None) or update a well run. Returns the new run's id on insert, else None."""
     data = dict(data)
     data["updated_at"] = datetime.utcnow().isoformat() + "Z"
     if use_supabase():
         t = get_supabase_client().table("well_runs")
-        (t.update(data).eq("id", run_id) if run_id else t.insert(data)).execute()
-        return
+        if run_id:
+            t.update(data).eq("id", run_id).execute()
+            return None
+        resp = t.insert(data).execute()
+        rows = resp.data or []
+        return int(rows[0]["id"]) if rows and rows[0].get("id") is not None else None
     conn = _pump_sqlite()
+    new_id = None
     if run_id:
         sets = ", ".join(f"{k} = ?" for k in data)
         conn.execute(f"UPDATE well_runs SET {sets} WHERE id = ?", (*data.values(), run_id))
     else:
-        conn.execute(f"INSERT INTO well_runs ({', '.join(data)}) VALUES ({', '.join('?' * len(data))})",
-                     tuple(data.values()))
+        cur = conn.execute(f"INSERT INTO well_runs ({', '.join(data)}) VALUES ({', '.join('?' * len(data))})",
+                           tuple(data.values()))
+        new_id = cur.lastrowid
     conn.commit()
     conn.close()
+    return new_id
 
 
 def delete_well_run(run_id: int):
@@ -2903,7 +2935,12 @@ def main():
                         if st.form_submit_button("💾 Save run", use_container_width=True):
                             try:
                                 new["created_by"] = st.session_state.username
-                                save_well_run(new)
+                                new_run_id = save_well_run(new)
+                                if new_run_id is not None:
+                                    try:
+                                        notify_new_pumping_async(new_run_id, st.session_state.username)
+                                    except Exception:
+                                        pass
                                 st.success("Well run saved")
                                 st.rerun()
                             except Exception as e:

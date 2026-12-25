@@ -6,6 +6,7 @@ tiny login_server process on the 512 MB Render instance.
 What it does
   * new-hunt ping when a hunt report is submitted (audience flag, see below)
   * new wildlife-survey ping when a survey is saved (same audience flag and rules as hunts)
+  * new pumping ping when a well run is saved (same audience flag and rules as hunts)
   * sunset + 1 hour reminder to Jeff only, once per club date, only on active
     Missouri South Zone duck-season days (duck_season.py) and only if nothing
     was logged for that date
@@ -136,6 +137,7 @@ class MemoryStore:
         self.events: dict[str, dict] = {}
         self.hunts: list[dict] = list(hunts or [])
         self.surveys: list[dict] = []
+        self.well_runs: list[dict] = []
         self._lock = threading.Lock()
 
     def upsert_subscription(self, endpoint, p256dh, auth, username, user_agent="") -> None:
@@ -197,6 +199,12 @@ class MemoryStore:
         for sv in self.surveys:
             if str(sv.get("id")) == str(survey_id):
                 return dict(sv)
+        return None
+
+    def well_run_by_id(self, run_id):
+        for wr in self.well_runs:
+            if str(wr.get("id")) == str(run_id):
+                return dict(wr)
         return None
 
 
@@ -287,6 +295,12 @@ class SupabaseStore:
                 seen.append(sp)
         row["species"] = seen
         return row
+
+    def well_run_by_id(self, run_id):
+        rows = (self.c.table("well_runs")
+                .select("id, well, on_date, on_time, off_date, off_time")
+                .eq("id", run_id).limit(1).execute().data or [])
+        return dict(rows[0]) if rows else None
 
 
 def default_store():
@@ -438,6 +452,94 @@ def notify_new_survey(survey_id, submitter: str = "", store=None, sender: Callab
         return {"status": "no_subscribers", "audience": audience}
     counts = deliver(subs, make_payload(body, tag=f"survey-{survey_id}"), store, sender=sender)
     log(f"new survey {survey_id}: audience={audience} sent={counts}")
+    return {"status": "sent", "audience": audience, "counts": counts, "body": body}
+
+
+
+# ---------------------------------------------------------------- new pumping (well run) ping
+def _pump_day(d) -> str:
+    dt = date.fromisoformat(str(d)[:10])
+    return f"{dt.strftime('%b')} {dt.day}"
+
+
+def _pump_clock(t) -> str:
+    hh, mm = str(t)[:5].split(":")
+    h = int(hh)
+    return f"{h % 12 or 12}:{mm} {'AM' if h < 12 else 'PM'}"
+
+
+def _pump_when(d, t) -> str:
+    out = _pump_day(d)
+    if t:
+        out += f" at {_pump_clock(t)}"
+    return out
+
+
+def _pump_hours(run: dict):
+    """Runtime in hours, same rule as the Pumping page: a missing time counts as midnight."""
+    if not run.get("on_date") or not run.get("off_date"):
+        return None
+    try:
+        def _dt(d, t):
+            return datetime.fromisoformat(f"{str(d)[:10]}T{str(t)[:5] if t else '00:00'}")
+        hrs = (_dt(run["off_date"], run.get("off_time")) - _dt(run["on_date"], run.get("on_time"))).total_seconds() / 3600
+        return max(0.0, hrs)
+    except Exception:
+        return None
+
+
+def _pump_hrs_label(h: float) -> str:
+    txt = f"{h:.1f}".rstrip("0").rstrip(".")
+    return f"{txt} hr" if txt == "1" else f"{txt} hrs"
+
+
+def pumping_message(run: dict) -> str:
+    """Name-free, like the hunt ping. Built only from the well-run fields: well, on/off date and time.
+    Notes are left out (free text, can be long)."""
+    well = (run.get("well") or "").strip()
+    head = f"Pumping logged: {well} well." if well else "Pumping logged."
+    on_d, off_d = run.get("on_date"), run.get("off_date")
+    if on_d and off_d:
+        msg = f"{head} On {_pump_when(on_d, run.get('on_time'))}, off {_pump_when(off_d, run.get('off_time'))}"
+        hrs = _pump_hours(run)
+        if hrs is not None:
+            msg += f" ({_pump_hrs_label(hrs)})"
+        return msg + "."
+    if on_d:
+        return f"{head} Turned on {_pump_when(on_d, run.get('on_time'))}, still running."
+    if off_d:
+        return f"{head} Turned off {_pump_when(off_d, run.get('off_time'))}."
+    return head
+
+
+def notify_new_pumping(run_id, submitter: str = "", store=None, sender: Callable | None = None) -> dict:
+    """Ping members that a well run was saved. Same audience flag, submitter rule and per-id dedupe
+    (push_events key pumping:<id>) as the hunt ping; names are never included."""
+    if not push_configured():
+        return {"status": "push_not_configured"}
+    store = store or default_store()
+    key = f"pumping:{run_id}"
+    if not store.claim_event(key, "new_pumping", f"submitter={submitter}"):
+        return {"status": "duplicate"}
+    try:
+        run = store.well_run_by_id(run_id)
+    except Exception:
+        store.release_event(key)
+        raise
+    if not run:
+        store.release_event(key)
+        return {"status": "run_not_found"}
+    body = pumping_message(run)
+
+    audience = new_hunt_audience()
+    if audience == "club":
+        subs = store.list_subscriptions(exclude_usernames=[submitter] if submitter else None)
+    else:
+        subs = store.list_subscriptions(usernames=[JEFF_USERNAME])
+    if not subs:
+        return {"status": "no_subscribers", "audience": audience}
+    counts = deliver(subs, make_payload(body, tag=f"pumping-{run_id}"), store, sender=sender)
+    log(f"new pumping run {run_id}: audience={audience} sent={counts}")
     return {"status": "sent", "audience": audience, "counts": counts, "body": body}
 
 
