@@ -658,6 +658,30 @@ def notify_new_hunt_async(hunt_id: int, submitter: str) -> None:
     threading.Thread(target=_post, daemon=True).start()
 
 
+def notify_new_survey_async(survey_id: int, submitter: str) -> None:
+    """Tell the in-container push service a wildlife survey was saved (fire and forget; never blocks
+    or fails the form). Same audience flag, submitter rule and name-free wording as the hunt ping."""
+    if not use_supabase():
+        return
+
+    def _post():
+        try:
+            import json as _json
+            import urllib.request as _rq
+
+            req = _rq.Request("http://127.0.0.1:8502/internal/survey-logged",
+                              data=_json.dumps({"survey_id": int(survey_id), "submitter": submitter}).encode(),
+                              headers={"Content-Type": "application/json"}, method="POST")
+            _rq.urlopen(req, timeout=5).read()
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_post, daemon=True).start()
+    except Exception:
+        pass
+
+
 def get_hunt_details(hunt_id: int) -> dict:
     if use_supabase():
         client = get_supabase_client()
@@ -2678,6 +2702,10 @@ def main():
                         created_by=st.session_state.username,
                     )
                     seen = ", ".join(species_list) if species_list else "nothing tagged"
+                    try:
+                        notify_new_survey_async(sid, st.session_state.username)
+                    except Exception:
+                        pass
                     st.success(f"Survey #{sid} saved — {location}: {seen}")
                 except Exception as e:
                     st.error(f"Save failed: {e}")
