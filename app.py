@@ -3519,7 +3519,8 @@ def main():
         disp = df[display_cols].copy()
         disp.columns = ["Hunt #", "Date", "Season", "Location", "Ducks", "Hunters", "Wind", "River"]
         if "pressure_inhg" in df.columns:
-            disp["Pressure"] = [pressure_mod.format_pressure(r) or "—" for _, r in df.iterrows()]
+            disp["Pressure (inHg)"] = [f"{float(v):.2f}" if pressure_mod._num_or_none(v) is not None else "—"
+                                      for v in df["pressure_inhg"]]
         disp["Date"] = pd.to_datetime(disp["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
         if dogs_mod.COLUMN in df.columns:
             disp["Dogs"] = df[dogs_mod.COLUMN].apply(dogs_mod.format_dogs)
