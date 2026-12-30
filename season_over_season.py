@@ -20,6 +20,7 @@ import pandas as pd
 import season_history as yoy
 
 WX = ["wind_mph", "wind_dir", "high", "low", "river_ft", "rain"]
+PX = ["pressure", "pressure_trend", "pressure_change_24h", "pressure_phase"]
 
 
 def _md(ts) -> str:
@@ -119,13 +120,13 @@ def daily_tracking(days: pd.DataFrame, cur: str, prev: str, as_of) -> pd.DataFra
             "prev_flags": " · ".join(_flags(pr)) if pr is not None else "",
         }
         row["diff"] = (row["cur_run"] - row["prev_run"]) if row["cur_run"] is not None else None
-        for w in WX:
-            row[f"cur_{w}"] = cr[w] if cr is not None and not future else None
-            row[f"prev_{w}"] = pr[w] if pr is not None else None
+        for w in WX + PX:
+            row[f"cur_{w}"] = cr[w] if cr is not None and not future and w in cr else None
+            row[f"prev_{w}"] = pr[w] if pr is not None and w in pr else None
         rows.append(row)
     cols = ["month", "day", "cur_date", "prev_date", "after_today", "is_today", "cur_hunted", "prev_hunted",
             "cur_birds", "cur_run", "prev_birds", "prev_run", "diff", "cur_youth", "prev_youth", "cur_corp",
-            "prev_corp", "cur_flags", "prev_flags"] + [f"{s}_{w}" for s in ("cur", "prev") for w in WX]
+            "prev_corp", "cur_flags", "prev_flags"] + [f"{s}_{w}" for s in ("cur", "prev") for w in WX + PX]
     return pd.DataFrame(rows, columns=cols)
 
 
@@ -224,7 +225,9 @@ def csv_bytes(track: pd.DataFrame, cur: str, prev: str) -> bytes:
              f"{cur} youth", f"{cur} corp", f"{cur} flags / notes",
              f"{prev} youth", f"{prev} corp", f"{prev} flags / notes",
              f"{cur} wind", f"{cur} high F", f"{cur} low F", f"{cur} river ft", f"{cur} rain in",
-             f"{prev} wind", f"{prev} high F", f"{prev} low F", f"{prev} river ft", f"{prev} rain in"]
+             f"{prev} wind", f"{prev} high F", f"{prev} low F", f"{prev} river ft", f"{prev} rain in",
+             f"{cur} pressure inHg", f"{cur} pressure trend", f"{cur} 24h change", f"{cur} pressure phase",
+             f"{prev} pressure inHg", f"{prev} pressure trend", f"{prev} 24h change", f"{prev} pressure phase"]
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(heads)
@@ -242,7 +245,12 @@ def csv_bytes(track: pd.DataFrame, cur: str, prev: str) -> bytes:
             _num(r["cur_river_ft"], 2), _num(r["cur_rain"], 2),
             _wind(r["prev_wind_mph"], r["prev_wind_dir"]), _num(r["prev_high"], 0), _num(r["prev_low"], 0),
             _num(r["prev_river_ft"], 2), _num(r["prev_rain"], 2),
-        ])
+        ] + [x for s in ("cur", "prev") for x in (
+            _num(r.get(f"{s}_pressure"), 2),
+            r.get(f"{s}_pressure_trend") if isinstance(r.get(f"{s}_pressure_trend"), str) else "",
+            _num(r.get(f"{s}_pressure_change_24h"), 2),
+            r.get(f"{s}_pressure_phase") if isinstance(r.get(f"{s}_pressure_phase"), str) else "",
+        )])
     return buf.getvalue().encode("utf-8-sig")
 
 
@@ -345,6 +353,22 @@ def _weather_pngs(days, prev, cur):
     return out
 
 
+def _pressure_png(days, prev, cur):
+    """Average birds per hunting day by pressure phase, both seasons (None if no phases yet)."""
+    import reports as rp
+    import pressure as pm
+    import pressure_analytics as pa
+    both = days[days["season"].isin([prev, cur])]
+    bp = pa.by_phase_season(both)
+    if bp.empty:
+        return None
+    series = {s: [float(bp[(bp["Season"] == s) & (bp["Phase"] == p)]["Avg birds / day"].sum()) for p in pm.PHASES]
+              for s in (prev, cur)}
+    png = rp.chart_grouped(pm.PHASES, series, "Average Birds per Day by Pressure Phase",
+                           ylabel="Avg birds / day", fmt="{:.0f}")
+    return png
+
+
 def add_sos_pages(pdf, days: pd.DataFrame, as_of, new_page=True):
     """Season over Season pages: summary cards, same-point comparison, charts, day-by-day table."""
     import reports as rp
@@ -395,6 +419,16 @@ def add_sos_pages(pdf, days: pd.DataFrame, as_of, new_page=True):
             pdf.chart_pair(wx[0], wx[1])
         else:
             pdf.chart(wx[0])
+
+    try:
+        _pp = _pressure_png(days, prev, cur)
+    except Exception:
+        _pp = None
+    if _pp is not None:
+        pdf.section("Harvest vs. pressure phase, both seasons", level=1,
+                    caption="Average birds per hunting day by where the morning fell in a pressure swing, "
+                            "read at legal shooting time (30 min before sunrise). Two seasons is a small sample.")
+        pdf.chart(_pp)
 
     track = daily_tracking(days, cur, prev, as_of)
     pdf.section("Daily tracking, year over year", level=1, new_page=True,

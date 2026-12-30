@@ -19,6 +19,7 @@ import hunt_rollup as hr
 
 DAY_COLUMNS = ["season", "date", "ducks", "geese", "geese_species", "birds", "youth", "corp", "note",
                "high", "low", "wind_mph", "wind_dir", "river_ft", "rain"]
+PRESSURE_DAY_COLUMNS = ["pressure", "pressure_trend", "pressure_change_24h", "pressure_phase"]
 
 SHORT_LABEL = {"2025-2026": "2025-26", "2026-2027": "2026-27", "2027-2028": "2027-28"}
 
