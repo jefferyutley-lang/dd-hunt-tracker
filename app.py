@@ -1068,7 +1068,31 @@ def finalize_pending_pressure() -> int:
     return changed
 
 
-def get_river_level_usgs(target_date: date) -> str | None:
+def get_river_level_usgs(target_date: date, details: dict | None = None) -> str | None:
+    """USGS gage height nearest the Auto Weather time; previous daily lookup if unavailable."""
+    if target_date <= club_today():
+        try:
+            cutoff = weather_fill.weather_cutoff(target_date)
+            early = weather_fill.before_weather_time(target_date)
+            start = datetime.combine(target_date, datetime.min.time(), tzinfo=CLUB_TZ)
+            end = cutoff if early else datetime.combine(target_date, datetime.max.time(), tzinfo=CLUB_TZ)
+            resp = requests.get(
+                "https://waterservices.usgs.gov/nwis/iv/",
+                params={"format": "json", "sites": "07024175", "parameterCd": "00065",
+                        "startDT": start.isoformat(timespec="seconds"), "endDT": end.isoformat(timespec="seconds")},
+                timeout=15,
+            )
+            reading = weather_fill.usgs_nearest_ft(resp.json(), target_date) if resp.status_code == 200 else None
+            if reading is not None:
+                if details is not None:
+                    details.update({"time": reading[1].isoformat(), "early": early})
+                return f"{reading[0]:.1f} ft"
+        except Exception:
+            pass
+    return _get_river_level_usgs_daily(target_date)
+
+
+def _get_river_level_usgs_daily(target_date: date) -> str | None:
     """Gage height (ft) for New Madrid USGS site 07024175 (Mississippi River) on the hunt date.
     The daily-values service has no gage-height series for this site, so the instantaneous readings for
     that club-local day are averaged (the old daily-only lookup always came back empty)."""
@@ -1097,89 +1121,57 @@ def get_river_level_usgs(target_date: date) -> str | None:
 
 def get_weather_open_meteo(target_date: date, lat: float = 36.68218, lon: float = -89.37869) -> dict | None:
     """
-    Smart weather fetch:
-    - If date == today: Use forecast API to get rainfall so far today + daily values
-    - If date is in the past: Use historical archive API for accurate full-day rainfall
+    Wind and overnight rainfall as of weather_fill.AUTO_WEATHER_TIME; high/low remain daily values.
+    Today uses the forecast API; past dates use the historical archive API.
     """
     today = club_today()
     try:
+        common = (
+            f"?latitude={lat}&longitude={lon}"
+            "&daily=temperature_2m_max,temperature_2m_min,wind_speed_10m_max,winddirection_10m_dominant"
+            "&hourly=wind_speed_10m,wind_direction_10m,precipitation"
+            "&timezone=America/Chicago&timeformat=unixtime"
+            "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch"
+        )
         if target_date == today:
-            # Today → use forecast for "rainfall so far today"
-            url = (
-                "https://api.open-meteo.com/v1/forecast"
-                f"?latitude={lat}&longitude={lon}"
-                "&current=precipitation"
-                "&daily=temperature_2m_max,temperature_2m_min,wind_speed_10m_max,winddirection_10m_dominant"
-                "&timezone=America/Chicago&temperature_unit=fahrenheit&wind_speed_unit=mph"
-            )
-            resp = requests.get(url, timeout=12)
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-
-            daily = data.get("daily", {})
-            current = data.get("current", {})
-
-            if not daily.get("temperature_2m_max"):
-                return None
-
-            wind_speed = int(round(daily['wind_speed_10m_max'][0]))
-            wind_dir = int(round(daily.get('winddirection_10m_dominant', [0])[0]))
-            directions = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-                          "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
-            wind_dir_text = directions[int((wind_dir + 11.25) / 22.5) % 16]
-
-            # Rainfall so far today (from current)
-            rainfall_so_far = round(current.get("precipitation", 0.0), 2)
-
-            return {
-                "temp_high": int(round(daily["temperature_2m_max"][0])),
-                "temp_low": int(round(daily["temperature_2m_min"][0])),
-                "wind": f"{wind_speed} mph {wind_dir_text}",
-                "rainfall": rainfall_so_far
-            }
-
+            url = "https://api.open-meteo.com/v1/forecast" + common
         else:
-            # Past date → use historical archive for accurate full day rainfall
-            url = (
-                "https://archive-api.open-meteo.com/v1/archive"
-                f"?latitude={lat}&longitude={lon}"
-                f"&start_date={target_date.isoformat()}&end_date={target_date.isoformat()}"
-                "&daily=temperature_2m_max,temperature_2m_min,wind_speed_10m_max,winddirection_10m_dominant,precipitation_sum"
-                "&timezone=America/Chicago&temperature_unit=fahrenheit&wind_speed_unit=mph"
+            url = ("https://archive-api.open-meteo.com/v1/archive" + common
+                   + f"&start_date={target_date.isoformat()}&end_date={target_date.isoformat()}")
+        resp = requests.get(url, timeout=12)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        daily = data.get("daily", {})
+        if not daily.get("temperature_2m_max"):
+            return None
+        hourly = data.get("hourly") or {}
+        wind = weather_fill.hourly_wind(hourly, target_date)
+        rainfall = weather_fill.hourly_rainfall(hourly, target_date)
+        if wind:
+            wind_text, wind_time = wind[0], wind[1].isoformat()
+        else:
+            wind_text = weather_fill.format_wind(
+                daily["wind_speed_10m_max"][0],
+                daily.get("winddirection_10m_dominant", [0])[0],
             )
-            resp = requests.get(url, timeout=12)
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            daily = data.get("daily", {})
-            if not daily.get("temperature_2m_max"):
-                return None
-
-            wind_speed = int(round(daily['wind_speed_10m_max'][0]))
-            wind_dir = int(round(daily.get('winddirection_10m_dominant', [0])[0]))
-            directions = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-                          "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
-            wind_dir_text = directions[int((wind_dir + 11.25) / 22.5) % 16]
-
-            rainfall = round(daily.get("precipitation_sum", [0.0])[0], 2)
-
-            return {
-                "temp_high": int(round(daily["temperature_2m_max"][0])),
-                "temp_low": int(round(daily["temperature_2m_min"][0])),
-                "wind": f"{wind_speed} mph {wind_dir_text}",
-                "rainfall": rainfall
-            }
-
+            wind_time = None
+        return {
+            "temp_high": int(round(daily["temperature_2m_max"][0])),
+            "temp_low": int(round(daily["temperature_2m_min"][0])),
+            "wind": wind_text,
+            "rainfall": rainfall,
+            "wind_time": wind_time,
+            "rain_time": weather_fill.rain_end(target_date).isoformat(),
+        }
     except Exception:
         return None
 
 
 def get_rainfall_open_meteo(target_date: date, lat: float = 36.68218, lon: float = -89.37869) -> float | None:
     """
-    Rain-only fetch for Submit auto-fill (inches):
-    - Today: sum hourly precipitation from local midnight through the current hour
-    - Past: full-day precipitation_sum from the historical archive
+    Rain-only fetch for Submit auto-fill (inches): midnight through the Auto Weather time.
+    Today before that time: completed hours so far today.
     Returns None on failure / future dates / API errors (including rate limits).
     """
     today = club_today()
@@ -1187,55 +1179,19 @@ def get_rainfall_open_meteo(target_date: date, lat: float = 36.68218, lon: float
         return None
     try:
         if target_date == today:
-            url = (
-                "https://api.open-meteo.com/v1/forecast"
-                f"?latitude={lat}&longitude={lon}"
-                "&hourly=precipitation"
-                "&timezone=America/Chicago"
-                "&forecast_days=1"
-                "&precipitation_unit=inch"
-            )
-            resp = requests.get(url, timeout=12)
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            if data.get("error"):
-                return None
-            hourly = data.get("hourly") or {}
-            times = hourly.get("time") or []
-            precip = hourly.get("precipitation") or []
-            if not times or not precip:
-                return None
-            now_local = datetime.now(ZoneInfo("America/Chicago")).strftime("%Y-%m-%dT%H:00")
-            total_in = 0.0
-            for t, p in zip(times, precip):
-                if not t.startswith(target_date.isoformat()):
-                    continue
-                if t > now_local:
-                    break
-                if p is not None:
-                    total_in += float(p)
-            return round(total_in, 2)
-
-        url = (
-            "https://archive-api.open-meteo.com/v1/archive"
-            f"?latitude={lat}&longitude={lon}"
-            f"&start_date={target_date.isoformat()}&end_date={target_date.isoformat()}"
-            "&daily=precipitation_sum"
-            "&timezone=America/Chicago"
-            "&precipitation_unit=inch"
-        )
+            url = "https://api.open-meteo.com/v1/forecast" + f"?latitude={lat}&longitude={lon}&forecast_days=1"
+        else:
+            url = ("https://archive-api.open-meteo.com/v1/archive"
+                   + f"?latitude={lat}&longitude={lon}"
+                   + f"&start_date={target_date.isoformat()}&end_date={target_date.isoformat()}")
+        url += "&hourly=precipitation&timezone=America/Chicago&timeformat=unixtime&precipitation_unit=inch"
         resp = requests.get(url, timeout=12)
         if resp.status_code != 200:
             return None
         data = resp.json()
         if data.get("error"):
             return None
-        daily = data.get("daily") or {}
-        vals = daily.get("precipitation_sum") or []
-        if not vals or vals[0] is None:
-            return None
-        return round(float(vals[0]), 2)
+        return weather_fill.hourly_rainfall(data.get("hourly") or {}, target_date)
     except Exception:
         return None
 
@@ -2762,13 +2718,9 @@ def main():
             st.session_state.rainfall_autofill_date = None
 
         st.markdown("### 🌧️ Auto Weather")
-        st.caption(
-            "Rainfall fills automatically when you pick a hunt date "
-            "(so far today, or the full day if the date is past). "
-            "Use Auto Weather for river level, temp, and wind — you can still edit everything below."
-        )
+        st.caption(weather_fill.auto_weather_help())
 
-        st.caption("Wind, high/low and river level left blank (or high/low left at 50/35) are filled from the farm for the hunt date when you save.")
+        st.caption("Wind, high/low and river level left blank (or high/low left at 50/35) are filled from the farm for the hunt date when you save, using the same times.")
         col_date, col_btn = st.columns([1.8, 2.2])
         with col_date:
             hunt_date = st.date_input("Hunt Date *", value=club_today(), key="hunt_date_input")
@@ -2785,7 +2737,8 @@ def main():
         with col_btn:
             if st.button("🔄 Auto Weather", use_container_width=True, type="secondary"):
                 with st.spinner("Contacting New Madrid gauge + Open-Meteo for your farm..."):
-                    river_val = get_river_level_usgs(hunt_date)
+                    river_details = {}
+                    river_val = get_river_level_usgs(hunt_date, details=river_details)
                     weather = get_weather_open_meteo(hunt_date)
                     rain_only = get_rainfall_open_meteo(hunt_date)
 
@@ -2816,7 +2769,13 @@ def main():
                         updated.append("Pressure")
 
                     if updated:
-                        st.success(f"✅ {' + '.join(updated)} loaded from {hunt_date}. You can still edit the values below.")
+                        st.success(
+                            f"✅ {' + '.join(updated)} loaded from {hunt_date}. "
+                            + weather_fill.auto_weather_note(
+                                hunt_date, weather, river_details, has_weather=bool(weather),
+                                has_rain="Rainfall" in updated, has_river=bool(river_val))
+                            + " You can still edit the values below."
+                        )
                     else:
                         st.warning("No data available for this date yet. Please enter the fields manually.")
 
@@ -2898,13 +2857,17 @@ def main():
             # Same sources as the Auto Weather button, but only blank fields are filled (typed values are never overwritten).
             # A failed lookup never blocks the save.
             weather_filled, weather_missing = [], []
+            _save_weather_info = {}
             _hd = st.session_state.hunt_date_input
             try:
                 with st.spinner("Filling blank weather from the farm..."):
                     data, weather_filled, weather_missing = weather_fill.fill_blank_weather(
                         data,
-                        lambda: get_weather_open_meteo(_hd),
-                        lambda: get_river_level_usgs(_hd),
+                        weather_fill.record_weather_lookup(
+                            _save_weather_info, "weather", lambda: get_weather_open_meteo(_hd)),
+                        weather_fill.record_weather_lookup(
+                            _save_weather_info, "river",
+                            lambda: get_river_level_usgs(_hd, details=_save_weather_info.setdefault("river", {}))),
                         auto_weather_tapped=(st.session_state.get("weather_tapped_date") == _hd),
                     )
             except Exception:
@@ -2931,7 +2894,8 @@ def main():
                 if data.get("_dog_retrieves_skipped"):
                     _save_msgs.append(("warning", "The hunt saved, but dog retrieves couldn't be stored yet (the database update for dogs hasn't been applied)."))
                 if weather_filled:
-                    _save_msgs.append(("info", "Filled from the farm for " + data["date"] + ": " + ", ".join(weather_filled) + "."))
+                    _save_msgs.append(("info", "Filled from the farm for " + data["date"] + ": " + ", ".join(weather_filled)
+                                       + weather_fill.save_weather_note(_hd, weather_filled, _save_weather_info) + "."))
                 if weather_missing:
                     _save_msgs.append(("caption", "Couldn't load " + ", ".join(weather_missing) + " for this date, so it was saved as entered. You can add it later from View Hunt History."))
                 if data.get("pressure_inhg") is not None:
