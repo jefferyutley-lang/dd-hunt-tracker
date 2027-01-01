@@ -30,6 +30,7 @@ from fpdf import FPDF, XPos, YPos
 from fpdf.fonts import FontFace
 
 import hunt_rollup as hr
+import pressure as pressure_mod
 from hunt_rollup import SPECIES, SPECIES_COLS, parse_hunters, species_totals
 
 # matplotlib is imported lazily (first chart only, Agg backend) to keep app memory low.
@@ -156,6 +157,7 @@ def hunts_df_from_rows(rows: list[dict]) -> pd.DataFrame:
         d = {"id": r.get("id"), "date": r.get("date"), "location": r.get("location"), "wind": r.get("wind"),
              "temp_high": r.get("high_temp"), "temp_low": r.get("low_temp"), "river_level": r.get("river_level"),
              "rainfall": r.get("rainfall") or 0, "notes": r.get("notes"), "season": r.get("season"),
+             **{k: r.get(k) for k in pressure_mod.ALL_PRESSURE_COLUMNS},
              "hunters": " | ".join(parse_hunters(r.get("hunters")))}
         for sp in SPECIES:
             d[SPECIES_COLS[sp]] = int(r.get(sp.lower().replace(" ", "_")) or 0)
@@ -710,6 +712,9 @@ def sec_hunt_log(pdf: DDReport, df: pd.DataFrame, new_page=True):
         sp = ", ".join(f"{s} {int(r[SPECIES_COLS[s]])}" for s in SPECIES if r[SPECIES_COLS[s]])
         pdf.note(f"Weather: {r.get('wind') or '-'} | High {r.get('temp_high')}F / Low {r.get('temp_low')}F | "
                  f"River: {r.get('river_level') or '-'} | Rain: {r.get('rainfall') or 0}\"    Species: {sp}", italic=False)
+        _ptxt = pressure_mod.describe_reading(r)
+        if _ptxt:
+            pdf.note(f"Pressure: {_ptxt}", italic=False)
         pdf.note(f"Hunters (as entered on this hunt): {', '.join(parse_hunters(r.get('hunters'))) or '-'}", italic=False)
         if clean(r.get("notes")):
             pdf.note(f"Notes: {r.get('notes')}")
@@ -780,10 +785,16 @@ def sec_wildlife(pdf: DDReport, sdf: pd.DataFrame, new_page=True):
         pdf.chart(chart_events(events, cats, "Survey Timeline (what was tagged)"))
     pdf.section("Survey Log", level=1)
     d = sdf.sort_values(["_d", "id"], ascending=False)
-    pdf.table(["Date", "Location", "Seen", "Who", "Notes"],
-              [[r["_d"].strftime("%Y-%m-%d") if pd.notna(r["_d"]) else "", r["location"], r["species_seen"],
-                r["observers"], r["notes"]] for _, r in d.iterrows()],
-              widths=(20, 22, 34, 28, 88))
+    if "pressure_inhg" in d.columns and d["pressure_inhg"].notna().any():
+        pdf.table(["Date", "Location", "Seen", "Who", "Pressure", "Notes"],
+                  [[r["_d"].strftime("%Y-%m-%d") if pd.notna(r["_d"]) else "", r["location"], r["species_seen"],
+                    r["observers"], pressure_mod.format_pressure(r) or "-", r["notes"]] for _, r in d.iterrows()],
+                  widths=(20, 22, 32, 22, 34, 62))
+    else:
+        pdf.table(["Date", "Location", "Seen", "Who", "Notes"],
+                  [[r["_d"].strftime("%Y-%m-%d") if pd.notna(r["_d"]) else "", r["location"], r["species_seen"],
+                    r["observers"], r["notes"]] for _, r in d.iterrows()],
+                  widths=(20, 22, 34, 28, 88))
 
 
 def sec_farm(pdf: DDReport, acts: list, plans: dict, year: int, new_page=True):
@@ -1160,14 +1171,23 @@ def build_excel_workbook(hunts: pd.DataFrame, season: str | None = None) -> byte
         ws.freeze_panes = "A2"
 
     d = df.sort_values("date")
+    def _pv(r, k, nd=2):
+        v = pressure_mod._num_or_none(r.get(k))
+        return None if v is None else round(v, nd)
+
+    def _ps(r, k):
+        v = r.get(k)
+        return v if isinstance(v, str) else None
+
     ws = wb.active
     ws.title = "Hunt Log"
     sheet(ws, ["Date", "Season", "Location", "Hunters", "Hunter Count", "Ducks", "Birds / Hunter", "Wind", "High F",
-               "Low F", "River", "Notes"] + SPECIES,
+               "Low F", "River", "Pressure inHg", "Pressure trend", "Pressure phase", "Notes"] + SPECIES,
           [[pd.to_datetime(r["date"]).date(), r.get("season"), r.get("location"), ", ".join(parse_hunters(r.get("hunters"))),
             len(parse_hunters(r.get("hunters"))), int(r["daily_total"]),
             round(r["daily_total"] / max(len(parse_hunters(r.get("hunters"))), 1), 2), r.get("wind"), r.get("temp_high"),
-            r.get("temp_low"), r.get("river_level"), r.get("notes")] + [int(r[SPECIES_COLS[sp]]) for sp in SPECIES]
+            r.get("temp_low"), r.get("river_level"), _pv(r, "pressure_inhg"), _ps(r, "pressure_trend"),
+            _ps(r, "pressure_phase"), r.get("notes")] + [int(r[SPECIES_COLS[sp]]) for sp in SPECIES]
            for _, r in d.iterrows()], {"Hunters": 60, "Notes": 30, "Date": 12})
     ws.cell(row=len(d) + 3, column=1, value="One row per hunt (hunter names as entered on each hunt). "
                                              "Club totals and trends are per hunting day - see the Daily Totals sheet.")

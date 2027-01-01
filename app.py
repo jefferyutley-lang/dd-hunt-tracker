@@ -23,6 +23,7 @@ import streamlit.components.v1 as components
 
 import hunt_rollup as rollup
 import weather_fill
+import pressure as pressure_mod
 import dog_retrieves as dogs_mod
 import hunt_numbers
 import season_history as yoy
@@ -257,6 +258,10 @@ def build_hunt_history_table(df: pd.DataFrame) -> pd.DataFrame:
         out["Low °F"] = None
     out["River"] = out["river_level"] if "river_level" in out.columns else ""
     out["Rainfall"] = out["rainfall"] if "rainfall" in out.columns else 0
+    if "pressure_inhg" in df.columns:
+        out["Pressure inHg"] = [pressure_mod._num_or_none(v) for v in df["pressure_inhg"]]
+        out["Pressure trend"] = [v if isinstance(v, str) else "" for v in df.get("pressure_trend", pd.Series([None] * len(df)))]
+        out["Pressure phase"] = [v if isinstance(v, str) else "" for v in df.get("pressure_phase", pd.Series([None] * len(df)))]
     # Species columns (friendly names)
     for sp in SPECIES:
         col = SPECIES_COLS[sp]
@@ -267,7 +272,7 @@ def build_hunt_history_table(df: pd.DataFrame) -> pd.DataFrame:
     cols = [
         "Date", "Season", "Location", "Hunters", "Hunter Count", "Ducks", "Birds / Hunter",
         "Wind", "High °F", "Low °F", "River", "Rainfall",
-    ] + list(SPECIES)
+    ] + (["Pressure inHg", "Pressure trend", "Pressure phase"] if "Pressure inHg" in out.columns else []) + list(SPECIES)
     # Keep Notes at end if present
     if "notes" in out.columns:
         out["Notes"] = out["notes"].fillna("")
@@ -298,6 +303,8 @@ def _sb_row_to_app(row: dict, hunters_as_list: bool = False) -> dict:
         "created_by": row.get("created_by"),
         "dog_retrieves": dogs_mod.parse_dog_retrieves(row.get(dogs_mod.COLUMN)),
     }
+    for _pc in pressure_mod.ALL_PRESSURE_COLUMNS:
+        out[_pc] = row.get(_pc)
     for sp in SPECIES:
         sb_col = SPECIES_SB_COLS[sp]
         app_col = SPECIES_COLS[sp]
@@ -332,6 +339,9 @@ def _app_data_to_sb(data: dict, hunters: list[str] | None = None) -> dict:
         payload["hunters"] = _hunters_to_sb(hunters)
     if dogs_mod.COLUMN in data:
         payload[dogs_mod.COLUMN] = dogs_mod.to_db(data.get(dogs_mod.COLUMN))
+    if "pressure_inhg" in data:   # only touch pressure when the caller worked it out
+        for _pc in pressure_mod.ALL_PRESSURE_COLUMNS:
+            payload[_pc] = data.get(_pc)
     return payload
 
 
@@ -445,6 +455,23 @@ def init_db():
                          r.get("river_level"), r.get("river_ft"), r.get("rainfall")))
     except Exception:
         pass
+
+    # Barometric pressure (migration; see supabase_pressure.sql)
+    for _tbl in ("hunts", "wildlife_surveys", "season_daily_harvest"):
+        for _pc, _pt in pressure_mod.SQLITE_COLUMN_TYPES.items():
+            try:
+                c.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_pc} {_pt}")
+            except sqlite3.OperationalError:
+                pass
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS pressure_hourly (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            observed_at TEXT NOT NULL,
+            pressure_inhg REAL NOT NULL,
+            source TEXT NOT NULL,
+            UNIQUE (observed_at, source)
+        )
+    """)
 
     # Dog retrieves (JSON text) if missing (migration)
     try:
@@ -592,16 +619,20 @@ def add_hunt(data: dict, hunters: list[str]) -> int:
         payload = _app_data_to_sb(data, hunters)
         if payload.get(dogs_mod.COLUMN) is None:
             payload.pop(dogs_mod.COLUMN, None)  # no dogs: never send the column (works before the migration)
-        try:
-            resp = client.table("hunts").insert(payload).execute()
-        except Exception as ex:
-            # The dog_retrieves column may not exist yet: save the hunt without it rather than losing the report.
-            if dogs_mod.COLUMN in payload and dogs_mod.is_missing_column_error(ex):
-                payload.pop(dogs_mod.COLUMN, None)
-                data["_dog_retrieves_skipped"] = True
+        for _attempt in range(3):
+            try:
                 resp = client.table("hunts").insert(payload).execute()
-            else:
-                raise
+                break
+            except Exception as ex:
+                # The dog_retrieves / pressure columns may not exist yet: save the hunt without them rather than losing the report.
+                if dogs_mod.COLUMN in payload and dogs_mod.is_missing_column_error(ex):
+                    payload.pop(dogs_mod.COLUMN, None)
+                    data["_dog_retrieves_skipped"] = True
+                elif pressure_mod.is_missing_pressure_column_error(ex) and any(k in payload for k in pressure_mod.ALL_PRESSURE_COLUMNS):
+                    payload = pressure_mod.strip_pressure(payload)
+                    data["_pressure_skipped"] = True
+                else:
+                    raise
         if not resp.data:
             raise RuntimeError("Supabase insert returned no row")
         return int(resp.data[0]["id"])
@@ -611,9 +642,6 @@ def add_hunt(data: dict, hunters: list[str]) -> int:
 
     count_cols = list(SPECIES_COLS.values())
     all_cols = ["date", "location", "wind", "temp_high", "temp_low", "river_level", "rainfall", "notes", "season", "dog_retrieves"] + count_cols
-    placeholders = ", ".join(["?"] * len(all_cols))
-    col_names = ", ".join(all_cols)
-
     values = [
         data.get("date"), data.get("location"), data.get("wind"),
         data.get("temp_high"), data.get("temp_low"), data.get("river_level"),
@@ -623,7 +651,12 @@ def add_hunt(data: dict, hunters: list[str]) -> int:
     ]
     for sp in SPECIES:
         values.append(int(data.get(SPECIES_COLS[sp], 0)))
-
+    if "pressure_inhg" in data and _sqlite_has_pressure(c, "hunts"):
+        for _pc in pressure_mod.ALL_PRESSURE_COLUMNS:
+            all_cols.append(_pc)
+            values.append(data.get(_pc))
+    placeholders = ", ".join(["?"] * len(all_cols))
+    col_names = ", ".join(all_cols)
     c.execute(f"INSERT INTO hunts ({col_names}) VALUES ({placeholders})", values)
     hunt_id = c.lastrowid
 
@@ -739,15 +772,19 @@ def update_hunt(hunt_id: int, data: dict, hunters: list[str]):
     if use_supabase():
         client = get_supabase_client()
         payload = _app_data_to_sb(data, hunters)
-        try:
-            client.table("hunts").update(payload).eq("id", hunt_id).execute()
-        except Exception as ex:
-            if dogs_mod.COLUMN in payload and dogs_mod.is_missing_column_error(ex):
-                payload.pop(dogs_mod.COLUMN, None)
-                data["_dog_retrieves_skipped"] = True
+        for _attempt in range(3):
+            try:
                 client.table("hunts").update(payload).eq("id", hunt_id).execute()
-            else:
-                raise
+                break
+            except Exception as ex:
+                if dogs_mod.COLUMN in payload and dogs_mod.is_missing_column_error(ex):
+                    payload.pop(dogs_mod.COLUMN, None)
+                    data["_dog_retrieves_skipped"] = True
+                elif pressure_mod.is_missing_pressure_column_error(ex) and any(k in payload for k in pressure_mod.ALL_PRESSURE_COLUMNS):
+                    payload = pressure_mod.strip_pressure(payload)
+                    data["_pressure_skipped"] = True
+                else:
+                    raise
         return
 
     conn = get_db_connection()
@@ -761,6 +798,10 @@ def update_hunt(hunt_id: int, data: dict, hunters: list[str]):
         data.get("rainfall", 0.0),
         data.get("notes"), data.get("season")
     ]
+    if "pressure_inhg" in data and _sqlite_has_pressure(c, "hunts"):
+        for _pc in pressure_mod.ALL_PRESSURE_COLUMNS:
+            set_cols.append(_pc)
+            values.append(data.get(_pc))
     if dogs_mod.COLUMN in data:
         set_cols.insert(9, "dog_retrieves")
         _dogs = dogs_mod.to_db(data.get("dog_retrieves"))
@@ -859,6 +900,174 @@ def load_sample_data() -> bool:
 
 
 # ---------------- AUTO-FILL HELPERS (River + Weather) ----------------
+def _sqlite_has_pressure(cursor, table: str) -> bool:
+    try:
+        return "pressure_inhg" in {r[1] for r in cursor.execute(f"PRAGMA table_info({table})").fetchall()}
+    except Exception:
+        return False
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def lookup_pressure_cached(date_iso: str) -> dict | None:
+    """Pressure for a record date at legal shooting time, with curve fields and the hourly curve. Cached 30 min."""
+    try:
+        res = pressure_mod.lookup_pressure_full(date.fromisoformat(str(date_iso)[:10]))
+    except Exception:
+        return None
+    if res and res.get("curve"):
+        res = dict(res)
+        res["curve"] = [(t.isoformat(timespec="minutes"), v) for t, v in res["curve"]]
+    return res
+
+
+def pressure_fields_for_save(typed_text, date_iso: str, existing: dict | None = None) -> tuple[dict, str]:
+    """Pressure columns to store for a hunt / survey.
+
+    * blank -> looked up for the date (stays blank if both sources fail)
+    * typed value equal to the automatic lookup for that date -> automatic value with trend, curve and source
+    * any other typed value -> kept as 'manual' (no trend)
+    * edit, same date, value unchanged -> the stored fields are kept as they are
+    * edit, date changed, value unchanged and the stored value was automatic -> looked up again for the new date
+    Returns (fields, status): 'auto', 'manual', 'kept' or 'missing'. Never raises.
+    """
+    raw = str(typed_text or "").strip()
+    typed = pressure_mod.parse_pressure(raw)
+    day = str(date_iso)[:10]
+    try:
+        if existing is not None:
+            old = pressure_mod._num_or_none(existing.get("pressure_inhg"))
+            old_day = str(existing.get("date") or existing.get("survey_date") or "")[:10]
+            unchanged = old is not None and typed is not None and abs(old - typed) < 0.005
+            if unchanged and old_day == day:
+                return {c: existing.get(c) for c in pressure_mod.ALL_PRESSURE_COLUMNS}, "kept"
+            if unchanged and old_day != day and existing.get("pressure_source") == pressure_mod.MANUAL_LABEL:
+                return {c: existing.get(c) for c in pressure_mod.ALL_PRESSURE_COLUMNS}, "kept"
+            if unchanged:
+                raw, typed = "", None   # automatic value carried over to a new date: look it up again
+        if raw and typed is None:
+            return pressure_mod.db_fields_full(None), "missing"
+        if typed is not None:
+            res = lookup_pressure_cached(day)
+            if res and abs(float(res["pressure_inhg"]) - typed) < 0.005:
+                store_pressure_curve(res)
+                return pressure_mod.db_fields_full(res), "auto"
+            return pressure_mod.manual_fields_full(typed), "manual"
+        res = lookup_pressure_cached(day)
+        if res:
+            store_pressure_curve(res)
+            return pressure_mod.db_fields_full(res), "auto"
+    except Exception:
+        pass
+    return pressure_mod.db_fields_full(None), "missing"
+
+
+def store_pressure_curve(res: dict | None) -> None:
+    """Save the hourly curve (upsert on observed_at + source). Never raises; skipped if the table isn't there yet."""
+    try:
+        rows = pressure_mod.curve_rows_iso(res)
+        if not rows:
+            return
+        if use_supabase():
+            get_supabase_client().table("pressure_hourly").upsert(rows, on_conflict="observed_at,source").execute()
+            return
+        conn = get_db_connection()
+        conn.executemany("""INSERT INTO pressure_hourly (observed_at, pressure_inhg, source) VALUES (?, ?, ?)
+                            ON CONFLICT(observed_at, source) DO UPDATE SET pressure_inhg = excluded.pressure_inhg""",
+                         [(r["observed_at"], r["pressure_inhg"], r["source"]) for r in rows])
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def load_pressure_hourly(start: datetime, end: datetime) -> list[dict]:
+    """Stored hourly curve rows between start and end. Empty if the table isn't there yet."""
+    try:
+        if use_supabase():
+            rows = (get_supabase_client().table("pressure_hourly").select("observed_at, pressure_inhg, source")
+                    .gte("observed_at", start.isoformat()).lte("observed_at", end.isoformat())
+                    .order("observed_at").execute().data or [])
+            return rows
+        conn = get_db_connection()
+        rows = [dict(r) for r in conn.execute(
+            "SELECT observed_at, pressure_inhg, source FROM pressure_hourly WHERE observed_at >= ? AND observed_at <= ? ORDER BY observed_at",
+            (start.isoformat(timespec="minutes"), end.isoformat(timespec="minutes"))).fetchall()]
+        conn.close()
+        return rows
+    except Exception:
+        return []
+
+
+def _pressure_curve_for_day(d: date, preferred: str | None = None):
+    """(target shooting time, curve DataFrame) for a date, from stored hourly rows; fetches + stores if missing."""
+    import pressure_analytics as pa
+    target = pressure_mod.shooting_time_for(d)
+    if target is None:
+        return None, pd.DataFrame()
+    a, b = pressure_mod.curve_window(target)
+    rows = load_pressure_hourly(a - timedelta(hours=1), b + timedelta(hours=1))
+    rows = pa.pick_curve(rows, preferred)
+    df = pa.curve_frame(rows, target)
+    if df.empty or df["hours"].max() < pressure_mod.CURVE_HOURS_AFTER - 1.5:
+        if d + timedelta(days=1) < club_today() or df.empty:
+            res = lookup_pressure_cached(d.isoformat())
+            if res and res.get("curve"):
+                store_pressure_curve(res)
+                pts = [{"observed_at": t, "pressure_inhg": v, "source": res.get("curve_source")} for t, v in res["curve"]]
+                df = pa.curve_frame(pts, target)
+    return target, df
+
+
+def finalize_pending_pressure() -> int:
+    """Finalize 'Pending' phases once readings after the hunt exist (called when analytics are viewed).
+
+    Recomputes curve fields from the stored hourly curve, refreshing that curve from the sources first.
+    Writes only pressure columns. Never raises and never sends notifications.
+    """
+    changed = 0
+    try:
+        today = club_today()
+        for table, date_col in (("hunts", "date"), ("wildlife_surveys", "observed_at"), ("season_daily_harvest", "harvest_date")):
+            try:
+                if use_supabase():
+                    client = get_supabase_client()
+                    recs = client.table(table).select(f"id, {date_col}, pressure_phase, pressure_source").eq("pressure_phase", "Pending").execute().data or []
+                else:
+                    conn = get_db_connection()
+                    sqlite_col = "survey_date" if table == "wildlife_surveys" else date_col
+                    recs = [dict(r) for r in conn.execute(
+                        f"SELECT id, {sqlite_col} AS {date_col}, pressure_phase, pressure_source FROM {table} WHERE pressure_phase = 'Pending'").fetchall()]
+                    conn.close()
+            except Exception:
+                continue
+            for r in recs:
+                try:
+                    d = date.fromisoformat(str(r[date_col])[:10])
+                    if d >= today:
+                        continue
+                    res = pressure_mod.lookup_pressure_full(d)
+                    if not res or res.get("pressure_phase") in (None, "Pending"):
+                        continue
+                    store_pressure_curve(res)
+                    upd = {c: res.get(c) for c in pressure_mod.CURVE_COLUMNS}
+                    if r.get("pressure_source") != pressure_mod.MANUAL_LABEL and res.get("pressure_source") == r.get("pressure_source"):
+                        pass
+                    if use_supabase():
+                        get_supabase_client().table(table).update(upd).eq("id", r["id"]).execute()
+                    else:
+                        conn = get_db_connection()
+                        conn.execute(f"UPDATE {table} SET " + ", ".join(f"{c} = ?" for c in upd) + " WHERE id = ?",
+                                     list(upd.values()) + [r["id"]])
+                        conn.commit()
+                        conn.close()
+                    changed += 1
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return changed
+
+
 def get_river_level_usgs(target_date: date) -> str | None:
     """Gage height (ft) for New Madrid USGS site 07024175 (Mississippi River) on the hunt date.
     The daily-values service has no gage-height series for this site, so the instantaneous readings for
@@ -1152,7 +1361,8 @@ def _wildlife_species_category(species: str) -> str:
     return "other"
 
 
-def add_wildlife_survey(survey_date: str, location: str, species_list: list[str], observers: str = "", notes: str = "", created_by: str = "") -> int:
+def add_wildlife_survey(survey_date: str, location: str, species_list: list[str], observers: str = "", notes: str = "", created_by: str = "",
+                        pressure: dict | None = None) -> int:
     """Quick scouting log — store which species were seen, no counts."""
     # Deduplicate while preserving order
     seen = []
@@ -1171,7 +1381,17 @@ def add_wildlife_survey(survey_date: str, location: str, species_list: list[str]
             "created_by": created_by or "",
             # observed_time / wind / weather omitted — UI does not collect them yet
         }
-        resp = client.table("wildlife_surveys").insert(survey_payload).execute()
+        if pressure:
+            for _pc in pressure_mod.ALL_PRESSURE_COLUMNS:
+                survey_payload[_pc] = pressure.get(_pc)
+        try:
+            resp = client.table("wildlife_surveys").insert(survey_payload).execute()
+        except Exception as ex:
+            # Pressure columns not migrated yet: save the survey without them.
+            if pressure and pressure_mod.is_missing_pressure_column_error(ex):
+                resp = client.table("wildlife_surveys").insert(pressure_mod.strip_pressure(survey_payload)).execute()
+            else:
+                raise
         if not resp.data:
             raise RuntimeError("Supabase wildlife survey insert returned no row")
         survey_id = int(resp.data[0]["id"])
@@ -1190,11 +1410,19 @@ def add_wildlife_survey(survey_date: str, location: str, species_list: list[str]
 
     conn = get_db_connection()
     c = conn.cursor()
-    c.execute(
-        """INSERT INTO wildlife_surveys (survey_date, location, observers, notes, created_by)
-           VALUES (?, ?, ?, ?, ?)""",
-        (survey_date, location, observers.strip(), notes.strip(), created_by),
-    )
+    if pressure and _sqlite_has_pressure(c, "wildlife_surveys"):
+        _pc_cols = list(pressure_mod.ALL_PRESSURE_COLUMNS)
+        c.execute(
+            f"""INSERT INTO wildlife_surveys (survey_date, location, observers, notes, created_by, {", ".join(_pc_cols)})
+               VALUES (?, ?, ?, ?, ?, {", ".join(["?"] * len(_pc_cols))})""",
+            (survey_date, location, observers.strip(), notes.strip(), created_by, *[pressure.get(k) for k in _pc_cols]),
+        )
+    else:
+        c.execute(
+            """INSERT INTO wildlife_surveys (survey_date, location, observers, notes, created_by)
+               VALUES (?, ?, ?, ?, ?)""",
+            (survey_date, location, observers.strip(), notes.strip(), created_by),
+        )
     survey_id = c.lastrowid
     for sp in seen:
         c.execute(
@@ -1212,7 +1440,7 @@ def get_all_wildlife_surveys_df() -> pd.DataFrame:
         # Embed sightings so we can build species_seen for the UI
         resp = (
             client.table("wildlife_surveys")
-            .select("id, observed_at, location, observers, notes, created_by, created_at, wildlife_survey_sightings(species)")
+            .select("*, wildlife_survey_sightings(species)")
             .order("observed_at", desc=True)
             .order("id", desc=True)
             .execute()
@@ -1249,6 +1477,7 @@ def get_all_wildlife_surveys_df() -> pd.DataFrame:
                     "created_by": r.get("created_by"),
                     "created_at": r.get("created_at"),
                     "species_seen": ", ".join(species_names),
+                    **{_pc: r.get(_pc) for _pc in pressure_mod.ALL_PRESSURE_COLUMNS},
                 }
             )
         return pd.DataFrame(mapped)
@@ -1263,12 +1492,15 @@ def get_all_wildlife_surveys_df() -> pd.DataFrame:
             s.notes,
             s.created_by,
             s.created_at,
-            GROUP_CONCAT(w.species, ', ') AS species_seen
+            GROUP_CONCAT(w.species, ', ') AS species_seen{pressure_cols}
         FROM wildlife_surveys s
         LEFT JOIN wildlife_survey_sightings w ON s.id = w.survey_id
         GROUP BY s.id
         ORDER BY s.survey_date DESC, s.id DESC
     """
+    _have = {r[1] for r in conn.execute("PRAGMA table_info(wildlife_surveys)").fetchall()}
+    _pc = [c for c in pressure_mod.ALL_PRESSURE_COLUMNS if c in _have]
+    query = query.format(pressure_cols=("" if not _pc else ", " + ", ".join("s." + c for c in _pc)))
     df = pd.read_sql_query(query, conn)
     conn.close()
     return df
@@ -2058,6 +2290,11 @@ def render_year_over_year(hunts_all: pd.DataFrame) -> None:
     """Year-over-year: past seasons (season_daily_harvest) vs seasons logged in the app. Per hunting day, no names."""
     hist = get_season_history_df()
     days = yoy.all_season_days(hunts_all, hist)
+    try:
+        import pressure_analytics as _pa
+        days = _pa.season_days_with_pressure(days, hunts_all, hist)
+    except Exception:
+        pass
     seasons = sorted(days["season"].unique().tolist()) if not days.empty else []
     if len(seasons) < 2:
         return
@@ -2155,6 +2392,16 @@ def render_year_over_year(hunts_all: pd.DataFrame) -> None:
         figt.update_layout(legend_title_text="")
         st.plotly_chart(figt, use_container_width=True, config={"displayModeBar": False})
     st.caption("Labels on the bars are the number of hunting days in that group. Weather for past seasons is the farm's weather for that date.")
+    try:
+        import pressure_analytics as _pa
+        _pd = _pa.season_days_with_pressure(both, hunts_all, hist)
+        _bp = _pa.by_phase_season(_pd)
+        if not _bp.empty:
+            st.plotly_chart(_phase_bar(_bp, "Average Birds per Day by Pressure Phase (label = days)", "Season"),
+                            use_container_width=True, config={"displayModeBar": False})
+            st.caption("Pressure phase at legal shooting time. Two seasons is a small sample.")
+    except Exception:
+        pass
 
     # ---- last season day by day
     with st.expander(f"{prev} day by day"):
@@ -2205,7 +2452,12 @@ def render_harvest_vs_weather(df: pd.DataFrame) -> None:
 
     metrics = [("🌡️ Temperature", "high", "High °F"), ("💨 Wind", "wind_mph", "Wind (mph)"),
                ("🌧️ Rain", "rain", "Rain (inches)"), ("🌊 River", "river_ft", "River (ft)")]
-    tabs = st.tabs([m[0] for m in metrics])
+    tabs = st.tabs([m[0] for m in metrics] + ["🔵 Pressure"])
+    with tabs[-1]:
+        try:
+            render_pressure_tab(df)
+        except Exception as exc:
+            st.caption(f"Pressure charts are unavailable right now ({type(exc).__name__}).")
     for tab, (_, col, label) in zip(tabs, metrics):
         with tab:
             d = wd.dropna(subset=[col]).copy()
@@ -2240,6 +2492,11 @@ def render_season_over_season(hunts_all: pd.DataFrame) -> None:
     """Reports tab: daily tracking year over year + Season over Season CSV / PDF downloads. Per hunting day, no names."""
     hist = get_season_history_df()
     days = yoy.all_season_days(hunts_all, hist)
+    try:
+        import pressure_analytics as _pa
+        days = _pa.season_days_with_pressure(days, hunts_all, hist)
+    except Exception:
+        pass
     cur, prev = sos.season_pair(days)
     if not cur or not prev:
         return
@@ -2523,6 +2780,8 @@ def main():
             st.session_state.auto_temp_low = 35
             st.session_state.weather_tapped_date = None
             st.session_state.weather_form_date = hunt_date
+            st.session_state.auto_pressure = ""
+            st.session_state.auto_pressure_note = ""
         with col_btn:
             if st.button("🔄 Auto Weather", use_container_width=True, type="secondary"):
                 with st.spinner("Contacting New Madrid gauge + Open-Meteo for your farm..."):
@@ -2549,6 +2808,12 @@ def main():
                         st.session_state.auto_rainfall = weather.get("rainfall", 0.0)
                         st.session_state.rainfall_autofill_date = hunt_date
                         updated.append("Rainfall")
+                    # Barometric pressure at legal shooting time (30 min before sunrise), Sikeston KSIK then Open-Meteo
+                    _pres = lookup_pressure_cached(hunt_date.isoformat())
+                    if _pres and _pres.get("pressure_inhg") is not None:
+                        st.session_state.auto_pressure = f"{float(_pres['pressure_inhg']):.2f}"
+                        st.session_state.auto_pressure_note = pressure_mod.describe_reading(_pres)
+                        updated.append("Pressure")
 
                     if updated:
                         st.success(f"✅ {' + '.join(updated)} loaded from {hunt_date}. You can still edit the values below.")
@@ -2586,6 +2851,17 @@ def main():
 
             # Rainfall row
             rainfall = st.number_input("Rainfall (inches)", min_value=0.0, max_value=20.0, value=float(st.session_state.auto_rainfall), step=0.1, format="%.2f")
+
+            # Barometric pressure row (optional; blank is filled on save)
+            pressure_text = st.text_input(
+                "Barometric pressure (inHg)", value=st.session_state.get("auto_pressure", ""), placeholder="30.10",
+                help="At legal shooting time (30 min before sunrise). Leave blank and it fills in when you save.",
+            )
+            if st.session_state.get("auto_pressure_note") and st.session_state.get("auto_pressure"):
+                st.caption("⏱️ " + st.session_state.auto_pressure_note)
+            else:
+                st.caption("Pressure is read at legal shooting time (30 min before sunrise) from Sikeston airport, "
+                           "or Open-Meteo if Sikeston is missing. Leave it blank to fill it when you save.")
 
             st.subheader("👥 Hunters (one per line)")
             hunters_text = st.text_area("Hunters", height=80, placeholder="Jeff Utley\nMike Thompson")
@@ -2634,6 +2910,13 @@ def main():
             except Exception:
                 pass
 
+            _p_status = "missing"
+            try:
+                _pf, _p_status = pressure_fields_for_save(pressure_text, data["date"])
+                data.update(_pf)
+            except Exception:
+                data.update(pressure_mod.db_fields_full(None))
+
             try:
                 new_id = add_hunt(data, hunters_list)
                 notify_new_hunt_async(new_id, st.session_state.username)
@@ -2651,6 +2934,10 @@ def main():
                     _save_msgs.append(("info", "Filled from the farm for " + data["date"] + ": " + ", ".join(weather_filled) + "."))
                 if weather_missing:
                     _save_msgs.append(("caption", "Couldn't load " + ", ".join(weather_missing) + " for this date, so it was saved as entered. You can add it later from View Hunt History."))
+                if data.get("pressure_inhg") is not None:
+                    _save_msgs.append(("info", "Pressure: " + pressure_mod.format_pressure(data, with_source=True) + "."))
+                elif _p_status == "missing":
+                    _save_msgs.append(("caption", "Couldn't load barometric pressure for this date, so it was saved blank. You can add it later from View Hunt History."))
                 try:
                     day_df = get_all_hunts_df()
                     day_df = day_df[day_df["date"].dt.strftime("%Y-%m-%d") == data["date"]]
@@ -2668,6 +2955,8 @@ def main():
                 st.session_state.auto_temp_high = int(data.get("temp_high", 50))
                 st.session_state.auto_temp_low = int(data.get("temp_low", 35))
                 st.session_state.auto_rainfall = float(data.get("rainfall", 0.0) or 0.0)
+                if data.get("pressure_inhg") is not None:
+                    st.session_state.auto_pressure = f"{float(data['pressure_inhg']):.2f}"
                 if "High/Low" in weather_filled:
                     st.session_state.weather_tapped_date = _hd   # temps now came from the farm (even if 50/35): not the untouched default
                 # Dogs card: start empty on the next run (new widget keys), so a second hunt that day doesn't
@@ -2714,6 +3003,11 @@ def main():
                 key="survey_other",
             )
             notes = st.text_area("Notes (optional)", height=80, placeholder="Activity, wind, anything worth remembering…")
+            survey_pressure_text = st.text_input(
+                "Barometric pressure (inHg, optional)", value="", placeholder="Leave blank to fill automatically",
+                help="At legal shooting time (30 min before sunrise) on the survey date.",
+            )
+            st.caption("Pressure is read at legal shooting time (30 min before sunrise) and filled in when you save if left blank.")
 
             submitted = st.form_submit_button("✅ SAVE SURVEY", use_container_width=True, type="primary")
 
@@ -2725,6 +3019,7 @@ def main():
                 st.error("Pick a location (or Other and type one).")
             else:
                 try:
+                    _spf, _sp_status = pressure_fields_for_save(survey_pressure_text, survey_date.isoformat())
                     sid = add_wildlife_survey(
                         survey_date=survey_date.isoformat(),
                         location=location,
@@ -2732,13 +3027,15 @@ def main():
                         observers=observers,
                         notes=notes,
                         created_by=st.session_state.username,
+                        pressure=_spf,
                     )
                     seen = ", ".join(species_list) if species_list else "nothing tagged"
                     try:
                         notify_new_survey_async(sid, st.session_state.username)
                     except Exception:
                         pass
-                    st.success(f"Survey #{sid} saved — {location}: {seen}")
+                    _p_txt = pressure_mod.format_pressure(_spf, with_source=True)
+                    st.success(f"Survey #{sid} saved — {location}: {seen}" + (f" · Pressure {_p_txt}" if _p_txt else ""))
                 except Exception as e:
                     st.error(f"Save failed: {e}")
 
@@ -2750,6 +3047,8 @@ def main():
         else:
             show = sdf[["id", "survey_date", "location", "species_seen", "observers", "notes"]].copy()
             show.columns = ["ID", "Date", "Location", "Seen", "Who", "Notes"]
+            if "pressure_inhg" in sdf.columns:
+                show.insert(3, "Pressure", [pressure_mod.format_pressure(r) or "—" for _, r in sdf.iterrows()])
             st.dataframe(show, use_container_width=True, hide_index=True)
             if is_admin and not sdf.empty:
                 del_id = st.selectbox(
@@ -3219,6 +3518,9 @@ def main():
         display_cols = [_no, "date", "season", "location", "daily_total", "hunters", "wind", "river_level"]
         disp = df[display_cols].copy()
         disp.columns = ["Hunt #", "Date", "Season", "Location", "Ducks", "Hunters", "Wind", "River"]
+        if "pressure_inhg" in df.columns:
+            disp["Pressure (inHg)"] = [f"{float(v):.2f}" if pressure_mod._num_or_none(v) is not None else "—"
+                                      for v in df["pressure_inhg"]]
         disp["Date"] = pd.to_datetime(disp["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
         if dogs_mod.COLUMN in df.columns:
             disp["Dogs"] = df[dogs_mod.COLUMN].apply(dogs_mod.format_dogs)
@@ -3251,6 +3553,8 @@ def main():
                     st.markdown(f"**Hunt #{sel_no}** — {details.get('date')} ({details.get('season', 'N/A')})")
                     st.write(f"**Location:** {details.get('location') or '—'}")
                     st.write(f"**Weather:** {details.get('wind') or '—'} | High {details.get('temp_high')}° / Low {details.get('temp_low')}° | River: {details.get('river_level') or '—'}")
+                    _p_line = pressure_mod.describe_reading(details)
+                    st.write(f"**Pressure:** {_p_line or '—'}")
                     st.write(f"**Hunters:** {', '.join(details.get('hunters', [])) or '—'}")
                     _dog_line = dogs_mod.format_dogs(details.get("dog_retrieves"))
                     st.write(f"**🐕 Dog retrieves:** {_dog_line or '—'}")
@@ -3274,6 +3578,13 @@ def main():
                             with ec1: e_high = st.number_input("High °F", value=details.get("temp_high") or 50)
                             with ec2: e_low = st.number_input("Low °F", value=details.get("temp_low") or 35)
                             with ec3: e_river = st.text_input("River Level", value=details.get("river_level") or "")
+                            _old_p = details.get("pressure_inhg")
+                            e_pressure = st.text_input(
+                                "Barometric pressure (inHg)",
+                                value=(f"{float(_old_p):.2f}" if _old_p is not None and _old_p == _old_p else ""),
+                                placeholder="Leave blank to fill automatically", key=f"edit_pressure_{sel_id}",
+                                help="At legal shooting time (30 min before sunrise). Clear it to look it up again.",
+                            )
                             e_hunters = st.text_area("Hunters (one per line)", value="\n".join(details.get("hunters", [])), height=70)
                             e_notes = st.text_area("Notes", value=details.get("notes") or "", height=80)
 
@@ -3294,6 +3605,11 @@ def main():
                                 }
                                 for sp in SPECIES:
                                     edit_data[SPECIES_COLS[sp]] = e_counts.get(sp, 0)
+                                try:
+                                    _epf, _ = pressure_fields_for_save(e_pressure, edit_data["date"], existing=details)
+                                    edit_data.update(_epf)
+                                except Exception:
+                                    pass
                                 try:
                                     update_hunt(sel_id, edit_data, e_h_list)
                                     st.success("Updated!")
@@ -3509,3 +3825,127 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def _phase_bar(pa_df, title, color_col=None):
+    import pressure as _pm
+    if color_col:
+        fig = px.bar(pa_df, x="Phase", y="Avg birds / day", color=color_col, barmode="group", text="Days",
+                     hover_data=["Days"], title=title, category_orders={"Phase": _pm.PHASES},
+                     color_discrete_sequence=YOY_COLORS)
+        fig.update_layout(legend_title_text="")
+    else:
+        fig = px.bar(pa_df, x="Phase", y="Avg birds / day", text="Days", hover_data=["Days"], title=title,
+                     category_orders={"Phase": _pm.PHASES})
+        fig.update_traces(marker_color="#1B3A2A", texttemplate="%{y} (%{text} d)")
+    fig.update_xaxes(tickvals=_pm.PHASES, ticktext=["Falling<br>(front approaching)", "Bottom<br>(front passing)",
+                                                   "Rising<br>(behind front)", "Peak<br>(high overhead)", "Steady"])
+    return fig
+
+
+def render_pressure_tab(df: pd.DataFrame) -> None:
+    """Pressure tab: per hunting day, no names. Includes both seasons."""
+    import pressure_analytics as pa
+
+    finalize_pending_pressure()
+    hunts_all = get_all_hunts_df()
+    hist = get_season_history_df()
+    days = yoy.all_season_days(hunts_all if hunts_all is not None and not hunts_all.empty else df, hist)
+    days = pa.season_days_with_pressure(days, hunts_all, hist)
+    if days.empty:
+        st.info("No hunting days yet.")
+        return
+    have = days[days["pressure"].notna()] if "pressure" in days.columns else days.iloc[0:0]
+    st.caption("Each point or bar is one hunting day (all hunts that day combined), both seasons together. "
+               "Pressure is read at legal shooting time (30 min before sunrise). "
+               "Phase describes where in a pressure swing the morning fell.")
+    if have.empty:
+        st.info("No pressure readings stored yet.")
+        return
+    phased = have[have["pressure_phase"].isin(pressure_mod.PHASES)]
+    pending = int((have["pressure_phase"] == pressure_mod.PHASE_PENDING).sum())
+    st.caption(f"{len(have)} of {len(days)} hunting days have pressure; {len(phased)} have a finished phase"
+               + (f"; {pending} pending until readings after the hunt are in" if pending else "") + ". "
+               "Two seasons is a small sample — treat these as hints, not rules.")
+
+    bp = pa.by_phase(have, "birds")
+    if not bp.empty:
+        st.plotly_chart(_phase_bar(bp, "Average Birds per Day by Pressure Phase (label = days)"),
+                        use_container_width=True, config={"displayModeBar": False})
+        bps = pa.by_phase_season(have)
+        if bps["Season"].nunique() > 1:
+            st.plotly_chart(_phase_bar(bps, "Average Birds per Day by Pressure Phase, by Season (label = days)", "Season"),
+                            use_container_width=True, config={"displayModeBar": False})
+
+    c = have.dropna(subset=["pressure_change_24h"]).copy()
+    if not c.empty:
+        c["Date"] = c["date"].dt.strftime("%b ") + c["date"].dt.day.astype(str) + c["date"].dt.strftime(", %Y")
+        fig = px.scatter(c, x="pressure_change_24h", y="birds", color="season", hover_data=["Date", "pressure", "pressure_phase"],
+                         labels={"pressure_change_24h": "Pressure change over 24 h before shooting time (inHg)",
+                                 "birds": "Birds (day total)", "season": "Season"},
+                         title="Birds per day vs 24-hour pressure change", color_discrete_sequence=YOY_COLORS)
+        fig.update_traces(marker={"size": 11})
+        fig.add_vline(x=0, line_dash="dot", line_color="#5b5b52")
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption(f"{len(c)} days. Left of 0 = pressure fell over the day before; right = it rose.")
+
+    lo = have.dropna(subset=["pressure_low_48h_hours"]).copy()
+    lo = lo[lo["pressure_phase"] != pressure_mod.PHASE_PENDING]
+    if not lo.empty:
+        lo["Date"] = lo["date"].dt.strftime("%b ") + lo["date"].dt.day.astype(str) + lo["date"].dt.strftime(", %Y")
+        fig = px.scatter(lo, x="pressure_low_48h_hours", y="birds", color="season", hover_data=["Date", "pressure", "pressure_phase"],
+                         labels={"pressure_low_48h_hours": "Hours from shooting time to the nearest low (negative = low was before)",
+                                 "birds": "Birds (day total)", "season": "Season"},
+                         title="Birds per day vs hours from the nearest pressure low", color_discrete_sequence=YOY_COLORS)
+        fig.update_traces(marker={"size": 11})
+        fig.add_vline(x=0, line_dash="dot", line_color="#5b5b52")
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption(f"{len(lo)} days. Near 0 = the low (front passing) was around shooting time.")
+
+    gs = pa.good_vs_slow(have)
+    if not gs.empty:
+        fig = px.bar(gs.melt(id_vars=["Phase", "Good %"], value_vars=["Good days", "Slow days"],
+                             var_name="Day", value_name="Days"),
+                     x="Phase", y="Days", color="Day", barmode="group", text="Days",
+                     title="Good vs slow days by pressure phase", category_orders={"Phase": pressure_mod.PHASES},
+                     color_discrete_map={"Good days": "#1B3A2A", "Slow days": "#C9B98A"})
+        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+        st.caption("Good = at or above that season's average birds per hunting day; slow = below. "
+                   + "; ".join(f"{r['Phase']}: {int(r['Good %'])}% good of {int(r['Good days'] + r['Slow days'])}" for _, r in gs.iterrows()) + ".")
+
+    # ---- pressure curve for a selected day
+    st.markdown("**Pressure curve for a hunt day**")
+    opts = list(have.sort_values("date", ascending=False)["date"])
+    pick = st.selectbox("Hunt day", opts, format_func=lambda d: pd.Timestamp(d).strftime("%a %b ") + str(pd.Timestamp(d).day) + pd.Timestamp(d).strftime(", %Y"),
+                        key="pressure_curve_day")
+    if pick is not None:
+        row = have[have["date"] == pick].iloc[0]
+        d = pd.Timestamp(pick).date()
+        target, cdf = _pressure_curve_for_day(d)
+        if target is None or cdf.empty:
+            st.info("No hourly pressure curve stored for this day yet.")
+        else:
+            import plotly.graph_objects as go
+            fig = go.Figure()
+            fig.add_scatter(x=cdf["hours"], y=cdf["pressure"], mode="lines+markers", name="Pressure",
+                            line=dict(color="#1B3A2A", width=3), marker=dict(size=4))
+            fig.add_vline(x=0, line_dash="dash", line_color="#B5651D")
+            fig.add_annotation(x=0, y=1.0, yref="paper", text="shooting time", showarrow=False, xanchor="left",
+                               font=dict(size=11, color="#B5651D"))
+            phase = row.get("pressure_phase")
+            phase_txt = pressure_mod.PHASE_LABELS.get(phase, phase) if isinstance(phase, str) else "—"
+            fig.update_layout(title=f"{pd.Timestamp(d).strftime('%b')} {d.day}, {d.year}: {int(row['birds'])} birds · "
+                                    f"{float(row['pressure']):.2f} inHg · {phase_txt}",
+                              xaxis_title="Hours from legal shooting time", yaxis_title="Pressure (inHg)",
+                              height=400, margin=dict(t=80, l=10, r=10, b=10))
+            st.plotly_chart(fig, use_container_width=True)
+            src = cdf["source"].iloc[0] if "source" in cdf.columns and len(cdf) else ""
+            st.caption(f"Hourly pressure from 48 h before to 24 h after shooting time ({src}).")
+
+    show = have.sort_values("date", ascending=False).copy()
+    show["Date"] = show["date"].dt.strftime("%Y-%m-%d")
+    show["Phase"] = show["pressure_phase"].map(lambda x: pressure_mod.PHASE_LABELS.get(x, x) if isinstance(x, str) else "—")
+    tbl = show[["Date", "season", "birds", "pressure", "pressure_trend", "pressure_change_24h", "pressure_low_48h_hours", "Phase"]].copy()
+    tbl.columns = ["Date", "Season", "Birds", "Pressure inHg", "Trend vs yesterday", "24 h change", "Hours to low", "Phase"]
+    with st.expander("Pressure by hunting day"):
+        st.dataframe(tbl, hide_index=True, use_container_width=True)
