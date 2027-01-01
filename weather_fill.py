@@ -241,7 +241,7 @@ def usgs_nearest_ft(payload, target_date: date) -> tuple[float, datetime] | None
 def auto_weather_help() -> str:
     label = clock_label(AUTO_WEATHER_TIME)
     now = weather_now().astimezone(WEATHER_TZ)
-    text = (f"Auto Weather uses wind and the nearest river gauge reading to {label} Central time on the hunt date. "
+    text = (f"Auto Weather uses the wind at {label} Central time on the hunt date and the nearest river gauge reading to that time. "
             f"High and low temperatures are for the whole day. "
             f"Rainfall fills automatically when you pick a date: total from midnight through {label} Central time. ")
     if before_weather_time(now.date()):
